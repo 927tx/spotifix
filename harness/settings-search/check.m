@@ -9,6 +9,8 @@
 #import "Core/SGUIMode.h"
 #import "Settings/SGPageTheme.h"
 #import "../harness-wait.h"
+#import "Core/SGCounterStore.h"
+#import "Shared/LocalFiles/LocalAudioImport.h"
 #import "Settings/SGModPage.h"
 #import "Settings/SGSettingsIndex.h"
 #import "Settings/SGSettingsSearch.h"
@@ -121,6 +123,19 @@ static void checkEveryHitIsUnique(NSArray<SGSettingsHit *> *hits, NSString *labe
 static void runChecks(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeySearchRecents];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kGate];
+
+    __block NSUInteger visibilityReads = 0;
+    SGModRow *dynamic = row(@"Dynamic option", nil);
+    dynamic.visible = ^BOOL { visibilityReads++; return YES; };
+    SGModPage *destination = [[SGModPage alloc] initWithTitle:@"Destination" intro:@"Before"
+        sections:@[SGSection(nil, @[dynamic])] footer:@"After"];
+    check(!destination.isViewLoaded && visibilityReads == 0, @"a search destination defers its table and visibility checks");
+    SGSettingsIndex *probe = [SGSettingsIndex new];
+    [probe startWithRoot:pageOf(@"Root", @[pageRow(@"Destination", ^UIViewController *{ return destination; })])];
+    pass(probe);
+    check(!destination.isViewLoaded && visibilityReads == 1 && [probe hitsForQuery:@"dynamic"].count == 1,
+          @"search checks the destination once without loading its view");
+    [probe stop];
 
     // The page itself is read as the field opens, so its own rows are found before a single page under it is built.
     built = 0;
@@ -479,10 +494,60 @@ static UIButton *clearButton(UIView *view) {
 }
 
 static SGModPage *searchPage(void) {
-    SGModPage *page = pageOf(@"Settings", @[row(@"Example", nil)]);
+    SGModRow *gated = row(@"Conditional", nil);
+    gated.visible = ^BOOL { return SGFlag(kGate, NO); };
+    SGModPage *page = pageOf(@"Settings", @[row(@"Example", nil), gated]);
     page.searchable = YES;
     [page loadViewIfNeeded];
     return page;
+}
+
+static void deliverDefaults(void) {
+    [NSNotificationCenter.defaultCenter postNotificationName:NSUserDefaultsDidChangeNotification object:NSUserDefaults.standardUserDefaults];
+    __block BOOL delivered = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ delivered = YES; });
+    HARNESS_AWAIT(delivered);
+}
+
+static void checkRebuilds(SGModPage *page, BOOL active) {
+    UISearchController *search = SGSettingsSearchField(page);
+    UITableView *table = ((UITableViewController *)search.searchResultsController).tableView;
+    __block NSUInteger builds = 0;
+    SGSettingsIndexRenamesWith(page, ^{ builds++; });
+    search.searchBar.text = @"Conditional";
+    [search.searchResultsUpdater updateSearchResultsForSearchController:search];
+    HARNESS_CHECK((table.window != nil) == active);
+    HARNESS_CHECK([table numberOfRowsInSection:1] == 0);
+    NSUInteger baseline = builds;
+    NSUserDefaults *store = NSUserDefaults.standardUserDefaults;
+    NSNumber *value = active ? @1 : @2;
+    [store setObject:@{@"Requests":value} forKey:@"spotifyglass.adblock.counts"];
+    [store setObject:@{@"Events":value} forKey:@"spotifyglass.privacy.counts"];
+    [store setObject:@{@"badge":value} forKey:SGKeySeenNew];
+    [store setObject:@[@{@"inode":value}] forKey:SGKeyLocalAudioImported];
+    deliverDefaults();
+    SGCounterStore *counter = [[SGCounterStore alloc] initWithKey:@"spotifyglass.adblock.counts"
+                                                        prepare:^BOOL(NSMutableDictionary *counts) { return NO; }];
+    [counter increment:@"Flush"];
+    [counter flush];
+    HARNESS_CHECK([store dictionaryForKey:@"spotifyglass.adblock.counts"][@"Flush"] != nil);
+    [store setObject:value forKey:@"host.unrelated"];
+    deliverDefaults();
+    if (!active) [search.searchResultsController viewWillAppear:NO];
+    HARNESS_CHECK(builds == baseline);
+    SGSetEnabled(kGate, YES);
+    deliverDefaults();
+    if (!active) {
+        HARNESS_CHECK(builds == baseline);
+        [search.searchResultsController viewWillAppear:NO];
+    }
+    HARNESS_CHECK(builds == baseline + 1 && [table numberOfRowsInSection:1] == 1);
+    NSLog(@"[harness] %@ bookkeeping rebuilds 0, visibility rebuilds 1", active ? @"active" : @"hidden");
+    SGSetEnabled(kGate, NO);
+    deliverDefaults();
+    search.searchBar.text = @"";
+    [search.searchResultsUpdater updateSearchResultsForSearchController:search];
+    HARNESS_CHECK([table numberOfRowsInSection:0] == 1);
 }
 
 static void checkSearchMargins(SGModPage *page) {
@@ -560,6 +625,8 @@ static void checkSearchMargins(SGModPage *page) {
         HARNESS_CHECK(styled(bar, UIColor.cyanColor, UIUserInterfaceStyleDark));
         HARNESS_AWAIT([clearButton(results).tintColor isEqual:UIColor.cyanColor]);
         HARNESS_CHECK(search.active && results.window);
+        checkRebuilds(page, YES);
+        checkRebuilds(cached, NO);
         search.active = NO;
         HARNESS_AWAIT(!results.window && !search.transitionCoordinator);
         checkSearchMargins(page);

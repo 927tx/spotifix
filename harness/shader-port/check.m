@@ -3,6 +3,7 @@
 #import "Shared/ShaderPort/SGShaderPortStore.m"
 #import "Shared/ShaderPort/SGPortLine.m"
 #import "Shared/ShaderPort/SGPortRenderer.m"
+#import "metal-failure.h"
 #import "Redesigned/ShaderPort/SGRShaderSound.m"
 #include "clover_wgsl.h"
 
@@ -105,8 +106,16 @@ static void checkBindings(void) {
         "p.z+p.w+cloverSoundTexture.read(uint2(255,1)).x,1);}";
     s.params = paramsFromArray(@[@{@"id":@"tint",@"type":@"color",@"default":@"#204010",@"slot":@12},
                                  @{@"id":@"gain",@"default":@.25,@"slot":@15}]);
+    withoutCommandQueue(^{
+        SGPortRenderer *failed = [[SGPortRenderer alloc] initWithShader:s];
+        CHECK(failed.problem && failed.failure == SGPortFailureRetryable);
+    });
+    withLibraryError(MTLLibraryErrorCompileFailure, ^{
+        SGPortRenderer *failed = [[SGPortRenderer alloc] initWithShader:s];
+        CHECK(failed.problem && failed.failure == SGPortFailurePermanent);
+    });
     SGPortRenderer *r = [[SGPortRenderer alloc] initWithShader:s];
-    CHECK(!r.problem && r.feedback && r.wantsAudio && r.wantsSound);
+    CHECK(!r.problem && r.failure == SGPortFailureNone && r.feedback && r.wantsAudio && r.wantsSound);
     id<MTLTexture> sdr = [r reuse:nil width:8 height:8 format:MTLPixelFormatBGRA8Unorm];
     CHECK(sdr && [r reuse:sdr width:8 height:8 format:MTLPixelFormatBGRA8Unorm] == sdr);
     CHECK([r reuse:sdr width:16 height:8 format:MTLPixelFormatBGRA8Unorm].width == 16);
@@ -162,6 +171,45 @@ static void checkBindings(void) {
     CHECK(!silent.problem && !silent.wantsAudio);
 }
 
+// Encode all slots before committing any of them. A shared scratch buffer
+// would make every draw read the last frame. Repeat to exercise reuse.
+static void checkLargeFrames(void) {
+    SGPortShader *shader = [SGPortShader new];
+    shader.source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Frame { float4 pad[256]; float key[12]; uint frameIndex; bool playing; float time; };"
+        "vertex float4 cloverVertex(uint i [[vertex_id]]) { return float4(float2((i<<1)&2u,i&2u)*2-1,0,1); }"
+        "fragment float4 cloverFragment(constant Frame& f [[buffer(0)]]) {"
+        "return float4(f.time, f.key[11], f.playing ? float(f.frameIndex)/255.f : 0.f, 1.f); }";
+    SGPortRenderer *r = [[SGPortRenderer alloc] initWithShader:shader];
+    CHECK(!r.problem);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:1 height:1 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageRenderTarget;
+    for (int batch = 0; batch < 2; batch++) {
+        id<MTLTexture> targets[frameCapacity];
+        id<MTLCommandBuffer> commands[frameCapacity];
+        for (int i = 0; i < frameCapacity; i++) {
+            int n = 1 + i + batch * frameCapacity;
+            SGPortFrame f = {.size={1,1}, .scale=1, .time=n/255.f, .index=3*n, .playing=n%2};
+            f.keys[11] = 2*n/255.f;
+            targets[i] = [r.device newTextureWithDescriptor:d];
+            commands[i] = [r draw:f into:targets[i] opaque:YES];
+            CHECK(commands[i]);
+        }
+        CHECK(![r beginFrame]);
+        for (int i = 0; i < frameCapacity; i++) {
+            int n = 1 + i + batch * frameCapacity;
+            [commands[i] commit];
+            [commands[i] waitUntilCompleted];
+            CHECK(commands[i].status == MTLCommandBufferStatusCompleted);
+            uint8_t pixel[4];
+            [targets[i] getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+            CHECK(pixel[2] == n && pixel[1] == 2*n && pixel[0] == (n%2 ? 3*n : 0));
+        }
+    }
+}
+
 static void checkState(NSString *path) {
     NSString *wgsl = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     CHECK(wgsl.length);
@@ -203,13 +251,15 @@ static void checkLineOverlay(SGPortShader *player, SGPortShader *line) {
         withString:@"texture2d<float> cloverSoundTexture [[texture(3)]], uint i [[vertex_id]]"];
     line.source = [line.source stringByReplacingOccurrencesOfString:@"float2 uv = float2(i"
         withString:@"float2 uv = cloverSoundTexture.read(uint2(0)).xy + float2(i"];
-    CHECK([[SGPortRenderer alloc] initWithShader:line].problem);
+    SGPortRenderer *invalid = [[SGPortRenderer alloc] initWithShader:line];
+    CHECK(invalid.problem && invalid.failure == SGPortFailurePermanent);
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc != 3) return 2;
     checkSpectrum();
     checkBindings();
+    checkLargeFrames();
     checkState(@(argv[2]));
     NSMutableDictionary *library = [NSMutableDictionary dictionary];
     collect([NSURL fileURLWithPath:@(argv[1])], YES, library);

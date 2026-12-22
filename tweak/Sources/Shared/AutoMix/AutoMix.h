@@ -84,6 +84,8 @@ void SGAutoMixHeard(NSString *oldURI, NSString *freshURI, double *old, double *f
 // The planned mix, for the Live Activity (which reads it every tick): when it starts and ends and the title of the
 // song it goes into. NO, the three untouched, while none is planned or once it is over. Main queue.
 BOOL SGAutoMixUpcoming(NSDate **start, NSDate **end, NSString **title);
+// Main queue. A plan was submitted or cleared early. Its natural end is a deadline.
+extern NSNotificationName const SGAutoMixPlanChanged;
 // The same planned mix as the engine will play it, for the DJ to time its line by: the old song's URI, the second of it
 // (`exit`) and of the new song (`entry`) that meet on the cues, and the overlap's seconds before and after them. The
 // entry is where the new song is really joined (the chooser's pick, the listener's pair or Claude's, or the sound's
@@ -93,6 +95,10 @@ BOOL SGAutoMixPlannedBlend(NSString **from, double *exit, double *entry, double 
 // The URI of the song a gather under way goes into (the skip out of the song or its natural end), nil while none is.
 // Main queue.
 NSString *SGAutoMixGatheringInto(void);
+// Main queue, before the decoder switches tracks. Estimated first second of
+// overlap on the outgoing audible clock, or -1 without a matching gather.
+extern NSNotificationName const SGAutoMixGatherTargetChanged;
+double SGAutoMixGatherStart(NSString *uri, double duration);
 // MixDJ.x: the DJ's pick while it is queued for the song playing and no song queued by hand comes before it, else nil.
 // AutoMix's transition goes into it even when Spotify has it further on than next. Main queue.
 NSString *SGMixDJWantedNext(void);

@@ -17,7 +17,10 @@ NSString *SGURIString(id uri) { return [uri isKindOfClass:NSString.class] ? uri 
 @property(nonatomic, copy) NSString *URI, *trackTitle, *artistName;
 @property(nonatomic, copy) NSDictionary *metadata;
 @end
-@implementation RecorderTrack @end
+static NSUInteger metadataReads;
+@implementation RecorderTrack
+- (NSDictionary *)metadata { metadataReads++; return _metadata; }
+@end
 @interface RecorderState : NSObject
 @property(nonatomic, strong) RecorderTrack *track;
 @property(nonatomic, copy) NSString *playbackId;
@@ -73,6 +76,18 @@ static void drainMain(void) {
     CHECK(applied);
 }
 
+static SGPlayLog *reopen(void) {
+    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    SGPlayLog *log = [[SGPlayLog alloc] initWithPath:[support stringByAppendingPathComponent:@"Retrine/Listening.tsv"]];
+    __block BOOL loaded = NO;
+    [log loadWithCompletion:^{ loaded = YES; }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
+    while (!loaded && deadline.timeIntervalSinceNow > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+    CHECK(loaded && !log.loadError);
+    return log;
+}
+
 int main(void) { @autoreleasepool {
     CHECK(observer && [observer respondsToSelector:@selector(playerStateDidReport:)]);
     // The switch persists in this process's defaults and the last run leaves it off.
@@ -81,7 +96,11 @@ int main(void) { @autoreleasepool {
     [observer playerStateDidChange:state(@"spotify:track:first", nil, nil)];
     setElapsed(120);
     [observer playerStateDidReport:state(@"spotify:track:unrelated", @"Wrong title", @"Wrong artist")];
-    [observer playerStateDidReport:state(@"spotify:track:first", @"Late title", @"Late artist")];
+    SPTPlayerState *complete = state(@"spotify:track:first", @"Late title", @"Late artist");
+    [observer playerStateDidReport:complete];
+    NSUInteger reads = metadataReads;
+    for (int i = 0; i < 100; i++) [observer playerStateDidReport:complete];
+    CHECK(reads > 0 && metadataReads == reads);
     setElapsed(140);
     SPTPlayerState *next = state(@"spotify:track:second", @"Next title", @"Next artist");
     [observer playerStateDidReport:next]; // PlayerState reports before announcing the transition
@@ -272,14 +291,7 @@ int main(void) { @autoreleasepool {
     NSUInteger beforeRestart = recordedPlays().count;
     setElapsed(1340);
     SGRestartPrepareExit();
-    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
-    SGPlayLog *reopened = [[SGPlayLog alloc] initWithPath:[support stringByAppendingPathComponent:@"Retrine/Listening.tsv"]];
-    __block BOOL loaded = NO;
-    [reopened loadWithCompletion:^{ loaded = YES; }];
-    NSDate *loadDeadline = [NSDate dateWithTimeIntervalSinceNow:60];
-    while (!loaded && loadDeadline.timeIntervalSinceNow > 0)
-        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
-    CHECK(loaded && !reopened.loadError);
+    SGPlayLog *reopened = reopen();
     NSUInteger restarted = 0;
     for (SGPlay *reopenedPlay in reopened.plays)
         if ([reopenedPlay.uri isEqual:@"spotify:track:restarting"]) {
@@ -288,5 +300,46 @@ int main(void) { @autoreleasepool {
         }
     CHECK(restarted == 1 && reopened.plays.count == beforeRestart + 1);
     puts("recorder: a restart's pre-exit step writes the 40 s play in progress, once");
+    setElapsed(1400);
+    [observer playerStateDidChange:stateWithID(repeated, @"A")];
+    setElapsed(1440);
+    [SGListeningLog() erase];
+    setElapsed(1445);
+    [observer playerStateDidReport:stateWithID(repeated, @"B")];
+    CHECK(!recordedPlays().count);
+    setElapsed(1485);
+    [SGListeningLog() erase];
+    setElapsed(1495);
+    [observer playerStateDidReport:stateWithID(repeated, @"A")];
+    setElapsed(1520);
+    [observer playerStateDidReport:stateWithID(repeated, @"C")];
+    plays = recordedPlays();
+    CHECK(plays.count == 1 && plays.firstObject.ms == 35000 && [plays.firstObject.uri isEqual:repeated]);
+    puts("recorder: erase discards 40 s, rejects 5 s, and saves only 35 s across same-URI replay and late reports");
+    setElapsed(1560);
+    RecorderState *waiting = (RecorderState *)stateWithID(repeated, @"C");
+    waiting.isPaused = YES;
+    [observer playerStateDidChange:(SPTPlayerState *)waiting];
+    [SGListeningLog() erase];
+    setElapsed(1600);
+    waiting.isPaused = NO;
+    waiting.isLoading = YES;
+    [observer playerStateDidChange:(SPTPlayerState *)waiting];
+    [SGListeningLog() erase];
+    setElapsed(1640);
+    [observer playerStateDidChange:stateWithID(repeated, @"D")];
+    CHECK(!recordedPlays().count);
+    recording(NO);
+    [SGListeningLog() erase];
+    setElapsed(1680);
+    [observer playerStateDidChange:stateWithID(repeated, @"E")];
+    CHECK(!recordedPlays().count);
+    puts("recorder: paused, loading and disabled time stay excluded after erase");
+    recording(YES);
+    setElapsed(1720);
+    [SGListeningLog() erase];
+    SGRestartPrepareExit();
+    CHECK(!reopen().plays.count);
+    puts("recorder: erase before restart leaves no saved interval on disk");
     return 0;
 } }

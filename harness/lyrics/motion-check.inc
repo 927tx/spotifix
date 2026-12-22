@@ -53,6 +53,14 @@ static void wordMotionChecks(void) {
     CGAffineTransform original = firstMotionWord(render(held, 3400)).transform;
     check(look.motion == SGRLyricsMotionDefault && original.ty == -2.5 && original.a == 1,
           @"a pre-motion look keeps the original unscaled spring");
+    SGKaraokeLine *brief = sungLine(0, @"Go");
+    brief.timing = SGKaraokeTimingWords;
+    brief.words.firstObject.end = brief.end = 80;
+    SGRKaraokeLineView *rewound = render(brief, 2000);
+    [rewound showTime:540];
+    CGFloat rewoundLift = firstMotionWord(rewound).transform.ty;
+    check(rewoundLift > -kLift && rewoundLift == firstMotionWord(render(brief, 540)).transform.ty,
+          @"rewinding past the glow deadline still restores the original spring's tail");
     look.motion = SGRLyricsMotionNatural;
     SGRSetLyricsLook(look, nil);
     SGKaraokeLine *mixed = sungLine(0, @"Go hold go go go");
@@ -69,6 +77,25 @@ static void wordMotionChecks(void) {
     [phrase showTime:3220];
     NSArray<UIView *> *words = [phrase valueForKey:@"words"];
     CGAffineTransform fast = words[3].transform;
+    // Revisit segments in both directions, including a full sweep and a rewind
+    // before the first word. Every frame should match a row placed there directly.
+    BOOL samePose = YES;
+    for (NSNumber *target in @[@3200, @5000, @(-300), @2200, @2900, @2901, @3210, @75, @5000]) {
+        double ms = target.doubleValue;
+        [phrase showTime:ms];
+        SGRKaraokeLineView *fresh = render(mixed, ms);
+        NSArray<UIView *> *expected = [fresh valueForKey:@"words"];
+        for (NSUInteger i = 0; i < words.count; ++i) {
+            UIView *lit = [words[i] valueForKey:@"lit"], *other = [expected[i] valueForKey:@"lit"];
+            samePose &= CGAffineTransformEqualToTransform(words[i].transform, expected[i].transform)
+                     && (lit.layer.mask != nil) == (other.layer.mask != nil)
+                     && (!lit.layer.mask || CGRectEqualToRect(lit.layer.mask.frame, other.layer.mask.frame))
+                     && lit.layer.shadowOpacity == other.layer.shadowOpacity;
+            for (NSUInteger j = 0; j < lit.subviews.count; ++j)
+                samePose &= CGAffineTransformEqualToTransform(lit.subviews[j].transform, other.subviews[j].transform);
+        }
+    }
+    check(samePose, @"forward and backward seeks restore each mask, glow, lift and letter wave exactly");
     held.backing = sungLine(0, @"Echo");
     held.backing.timing = SGKaraokeTimingWords;
     held.backing.words.firstObject.end = held.backing.end = 2400;
@@ -478,6 +505,50 @@ static void motionChecks(UIWindow *window) {
           @"re-grabbing and resuming a return keeps both visible bands populated");
     scroll.layer.speed = 1;
     scroll.layer.timeOffset = 0;
+    __block NSUInteger ends = 0, flicks = 0;
+    view.browsingEnded = ^{
+        ends++;
+        check(!time.alpha && CGPointEqualToPoint(scroll.contentOffset, CGPointZero),
+              @"destructive browse end sees a reset viewport and hidden timestamp");
+    };
+    view.browsingFlicked = ^(CGFloat velocity) { flicks++; };
+    void (^flick)(void) = ^{
+        CGPoint target = scroll.contentOffset;
+        [scroll.delegate scrollViewWillEndDragging:scroll withVelocity:CGPointMake(0, 1) targetContentOffset:&target];
+        [scroll.delegate scrollViewDidEndDragging:scroll willDecelerate:NO];
+        [scroll.delegate scrollViewDidEndDecelerating:scroll];
+    };
+    for (NSUInteger pass = 1; pass <= 2; pass++) {
+        [scroll.delegate scrollViewWillBeginDragging:scroll];
+        scroll.contentOffset = CGPointMake(0, [view topOfLine:20] + 6);
+        HARNESS_AWAIT(row(20) && time.alpha);
+        if (pass == 1) {
+            UIView *prior = row(20);
+            [view restyle];
+            HARNESS_AWAIT(row(20) && row(20) != prior);
+            [view removeFromSuperview];
+            [root.view addSubview:view];
+            autoTick(view);
+            HARNESS_AWAIT(row(20) && time.alpha);
+            check(!ends && scroll.contentOffset.y != 0, @"same-width restyle and temporary detach keep browsing");
+        }
+        flick();
+        check(flicks == pass, @"a fresh browse accepts a flick");
+        if (pass == 1) view.frame = CGRectMake(0, 0, 480, 320);
+        else {
+            SGHarnessPlayingTrack = @"motion-missing";
+            SGKaraokeKeepLines(SGHarnessPlayingTrack, nil);
+        }
+        autoTick(view);
+        HarnessDrainLyricsWork();
+        flick();
+        [view followSong];
+        check(ends == pass && flicks == pass && !scroll.contentOffset.y && !time.alpha,
+              pass == 1 ? @"width rebuild ends once and ignores late scroll callbacks" :
+                          @"track removal ends once without waiting for new lyrics");
+    }
+    view.browsingEnded = nil;
+    view.browsingFlicked = nil;
     SGKaraokeLine *plain = sungLine(0, @"Plain");
     plain.timing = SGKaraokeTimingNone;
     SGHarnessPlayingTrack = @"motion-plain";
@@ -519,6 +590,16 @@ static void motionChecks(UIWindow *window) {
         UILabel *glyph = extrasLabel(litRow, text);
         check([glyph.textColor isEqual:UIColor.darkGrayColor] || [glyph.textColor isEqual:UIColor.blackColor],
               [@"light player ink for " stringByAppendingString:text]);
+    }
+    UIView *echo = [litRow valueForKey:@"backing"];
+    UIColor *echoInk = extrasLabel(echo, @"Echo").textColor;
+    CGFloat room = echo.bounds.size.height;
+    for (NSUInteger cycle = 0; cycle < 2; cycle++) {
+        [(SGRKaraokeLineView *)litRow setBackingRevealed:NO room:room];
+        check(!echo.alpha, @"collapsed light backing is hidden");
+        [(SGRKaraokeLineView *)litRow setBackingRevealed:YES room:room];
+        check(echo.alpha == 1 && [extrasLabel(echo, @"Echo").textColor isEqual:echoInk],
+              @"repeated light backing reveal preserves opacity and ink");
     }
     UIView *word = firstMotionWord((id)litRow);
     check([[(UILabel *)[word valueForKey:@"lit"] textColor] isEqual:UIColor.blackColor] &&

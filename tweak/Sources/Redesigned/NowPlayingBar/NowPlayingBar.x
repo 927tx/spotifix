@@ -263,8 +263,15 @@ static BOOL inStrip(UIView *view, UIView *root) {
     return NO;
 }
 
+static BOOL visibleStrip(UIView *view, UIView *root) {
+    if (!isStrip(view) || !view.window || view.bounds.size.height < 1) return NO;
+    for (UIView *up = view; up && up != root; up = up.superview)
+        if (up.hidden || up.alpha < 0.01) return NO;
+    return YES;
+}
+
 static UIView *stripIn(UIView *root) {
-    return SGFirstView(root, ^BOOL(UIView *v) { return isStrip(v); });
+    return SGFirstView(root, ^BOOL(UIView *v) { return visibleStrip(v, root); });
 }
 
 static BOOL eachOutsideStrip(UIView *view, UIView *root, BOOL (^visit)(UIView *)) {
@@ -1590,25 +1597,29 @@ static BOOL inSight(UIView *view, UIView *unit) {
 // the track's artist follows, so a short title ("Rock" by "Roll") never takes the line of a longer one
 // ("Rock • Roll" by "The Band"). Nil when none matches.
 static NSString *scanKnownTitle(SPTPlayerState *state, NSString *line, NSString *visibleArtist, SPTPlayerTrack **match) {
-    NSMutableArray *tracks = [NSMutableArray array];
-    if (state.track) [tracks addObject:state.track];
-    if ([state.future isKindOfClass:NSArray.class]) [tracks addObjectsFromArray:state.future];
-    if ([state.reverse isKindOfClass:NSArray.class]) [tracks addObjectsFromArray:state.reverse];
+    // Walk the snapshot in priority order without copying both queues for each
+    // page. An exact current title can return without touching any queue item.
+    NSArray *future = SGPlayerFuture(state), *reverse = state.reverse;
+    NSUInteger upcoming = future.count, played = [reverse isKindOfClass:NSArray.class] ? reverse.count : 0;
+    Class trackClass = NSClassFromString(@"SPTPlayerTrack");
     NSString *best = nil;
     NSUInteger bestArtistLength = 0;
-    for (id item in tracks) {
-        if (![item isKindOfClass:NSClassFromString(@"SPTPlayerTrack")]) continue;
+    for (NSUInteger i = 0; i <= upcoming + played; i++) {
+        id item = i == 0 ? state.track : i <= upcoming ? future[i - 1] : reverse[i - 1 - upcoming];
+        if (![item isKindOfClass:trackClass]) continue;
         SPTPlayerTrack *track = item;
-        NSString *title = track.trackTitle, *artist = track.artistName;
+        NSString *title = track.trackTitle;
         if (![title isKindOfClass:NSString.class] || !title.length) continue;
         if (title.length < best.length) continue;
         BOOL exact = [line isEqualToString:title];
         NSString *pageArtist = visibleArtist;
         if (!exact) {
+            if (![line hasPrefix:title]) continue;
             NSString *head = [title stringByAppendingString:kBullet];
             if (![line hasPrefix:head] || line.length == head.length) continue;
             pageArtist = [line substringFromIndex:head.length];
         }
+        NSString *artist = track.artistName;
         BOOL hasArtist = [artist isKindOfClass:NSString.class] && artist.length;
         NSUInteger artistLength = hasArtist && [pageArtist hasPrefix:artist] ? artist.length : 0;
         if (!exact && hasArtist && !artistLength) continue;
@@ -1863,14 +1874,21 @@ UIView *SGRBarPreviewText(SPTPlayerTrack *track, UIScrollView *pager, CGFloat pa
 CGFloat SGRNowPlayingInlineHeight(UIWindow *window) {
     UIView *view = sg_container.viewIfLoaded;
     UIView *bar = sg_container.childViewControllers.firstObject.viewIfLoaded;
-    if (!window || view.window != window || !bar || bar.superview != view || sg_capsule || !barIsActiveForView(view)) return 0;
-    UIView *strip = stripIn(bar);
-    BOOL jam = strip && !strip.hidden && strip.alpha >= 0.01 && strip.window && strip.bounds.size.height >= 1;
-    if (jam) return 0;
+    NSString *reason = nil;
     CGFloat left, right;
-    if (!bar.translatesAutoresizingMaskIntoConstraints &&
-        (view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft || !spotifyEdges(bar, &left, &right))) return 0;
-    return bar.bounds.size.height;
+    if (!window || view.window != window) reason = @"container off window";
+    else if (!bar || bar.superview != view) reason = @"card not attached";
+    else if (sg_capsule) reason = @"regular width capsule";
+    else if (!barIsActiveForView(view)) reason = @"inactive app or scene";
+    else if (stripIn(bar)) reason = @"visible attachment";
+    else if (!bar.translatesAutoresizingMaskIntoConstraints &&
+             (view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft || !spotifyEdges(bar, &left, &right)))
+        reason = @"card edges unavailable";
+    else if (bar.bounds.size.height <= 0) reason = @"card not sized";
+    if (!reason) return bar.bounds.size.height;
+    static NSMutableSet<NSString *> *logged;
+    SGLogOnce(&logged, reason, @"now playing bar: no inline slot (%@)");
+    return 0;
 }
 
 static CGFloat placeInline(UIViewController *container, SGRBarButtons layout, UIView *strip) {
@@ -2003,19 +2021,21 @@ static void styleNowPlayingBar(UIViewController *container) {
     }
     // What is painted now, before it goes clear; SGRRepaint.x adds what Spotify paints later. Its size is
     // judged when the card is chosen: in a Jam the card can still be unsized here (harness/tabbar).
+    // Find the first visible Jam strip on the same pass. Most layouts have no
+    // strip, so searching separately would walk the whole bar twice.
+    __block UIView *strip = nil;
     SGForEachView(bar, ^(UIView *v) {
         if (!SGKeepsColor(v) && SGIsVisibleColor(v.layer.backgroundColor) && !SGIsGlassPane(v)) [sgr_nowPlayingPainted addObject:v];
+        if (!strip && visibleStrip(v, bar)) strip = v;
     });
     // The card stays while it still holds the track with no strip in it, whatever Spotify paints after.
     UIView *marker = trackMarker(bar);
-    UIView *strip = stripIn(bar);
     UIView *card = sg_card;
     if (!card || !isGoodCard(card, bar, marker) || [strip isDescendantOfView:card]) card = sg_card = chooseCard(bar, marker, strip);
 
     container.view.layer.backgroundColor = NULL;
     SGStripBackgrounds(bar);
 
-    if (strip && (strip.hidden || strip.alpha < 0.01 || !strip.window)) strip = nil;
     // Spotify lays the strip out after the bar and moves it in, so the bar is styled again a moment after
     // the strip has moved, until it stays put.
     CGRect stripFrame = strip ? SGFrameIn(strip, container.view) : CGRectZero;
@@ -2027,7 +2047,6 @@ static void styleNowPlayingBar(UIViewController *container) {
             else sg_barNeedsStyle = YES;
         });
     }
-    if (strip.bounds.size.height < 1) strip = nil;
     BOOL capsule = SGRPlayerIPadRegular(container.view);
     if (capsule != sg_capsule) {
         sg_capsule = capsule;

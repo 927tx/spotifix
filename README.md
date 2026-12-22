@@ -326,9 +326,29 @@ Turn on **Suggestions only** in **DJ**, then switch on the DJ. Open **View sugge
 what fits the song playing now. Tap **Play next** to queue that pick, or leave it alone and your
 playlist keeps going. Switching modes leaves songs already in the queue in place.
 
-For a full set, turn **Suggestions only** off. Choose a mix under **Vibe**, or use **Follow the song**
-to let each track guide the next. The DJ learns from skips and replays. Under **Talk**, choose how
-often you want to hear introductions.
+For a full set, turn **Suggestions only** off. **Follow playlist** uses the playing playlist as
+the default vibe and follows the song elsewhere. Pin a mix or choose **Follow the song** to
+override it. Turn on **Show pick details** for the local ranking, score breakdown, tempo and
+key where available. A cloud model can choose a different song from the local favourite.
+
+Use **Talk** to choose how often Echo speaks and **DJ voice volume** to adjust the next line.
+**Announce before the transition** uses the iPhone voice to name the next pick without spending
+voice credits. Echo skips the announcement if the transition is too close.
+
+Under **DJ memory backup**, choose a private folder in iCloud Drive or Files to save learned
+preferences and exclusions automatically. Anyone with folder access can read the backup.
+**Restore from Files** asks before replacing local memory. Restoring or forgetting stops
+automatic backups and leaves existing files in place.
+
+### Hear a venue without running the DJ
+
+Open **DJ → Echo Stage**, choose **Club**, enable **Keep the stage on without DJ** and select
+**Bands** in **Spatial mixer**. You can now switch off DJ and AutoMix. Bands gives you stereo
+placement and room reverb without running live stem separation. Try **Festival** for a longer
+tail or **Studio** for a subtler effect. Adjust **Music effect** to blend in the original mix.
+**Reverb** controls the room sound independently of placement. Each venue remembers the level
+across Bands and AI stems. At 100% you hear the preset, 0% turns off its reverb and 200% doubles
+the reverb signal. **Music effect** at 0% bypasses the whole stage, including reverb.
 
 ### Mix two tracks by ear
 
@@ -370,7 +390,9 @@ identifies the upstream code it builds on.
 4. When the run finishes, download the build under **Artifacts**. Extract the IPA from the archive
    and sign it with your preferred signer, such as SideStore or Feather.
 
-The default bundle ID is `app.retrine.player`. Reusing it can replace an existing installation.
+The GitHub Actions build uses Disco Violet and defaults to `app.spotifix.player`.
+It can install alongside the earlier `app.retrine.player` build. Each app keeps its own settings
+and downloads. Reusing an existing bundle ID can replace that installation.
 A mismatch with your signing App ID can stop the Lock Screen player from opening the app.
 
 <details>
