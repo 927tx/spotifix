@@ -287,8 +287,11 @@ static NSUInteger searchPlacesChecks(void) {
     NSArray<SGModRow *> *primary = page.sections.firstObject.rows;
     check(primary.count == 2 && [primary.firstObject.searchIdentifier isEqual:@"page.dj"] &&
           [primary.lastObject.searchIdentifier isEqual:@"page.automix"], @"DJ and AutoMix always lead, even above signing warnings");
-    SGModRow *power = nil, *layout = nil;
-    for (SGModRow *link in page.sections.lastObject.rows) {
+    SGModRow *power = nil, *layout = nil, *visual = nil;
+    SGModRow *discord = page.sections.lastObject.rows.firstObject;
+    check(page.sections.lastObject.rows.count == 1 && [discord.searchIdentifier isEqual:@"community.discord"] &&
+          discord.action && discord.subtitle.length && !discord.page, @"Discord is a single link below all settings");
+    for (SGModRow *link in page.sections[page.sections.count - 2].rows) {
         check([link.searchIdentifier hasPrefix:@"category."] && link.subtitle.length, @"categories preview their settings");
         SGModPage *child = link.page ? (SGModPage *)link.page() : nil;
         check([child isKindOfClass:SGModPage.class] && [child.title isEqual:link.title] &&
@@ -297,18 +300,25 @@ static NSUInteger searchPlacesChecks(void) {
             for (SGModRow *row in child.sections.firstObject.rows) {
                 if ([row.key isEqual:SGKeyOptimizeLowPower]) power = row;
                 if ([row.searchIdentifier isEqual:SGRKeyHomeLayout]) layout = row;
+                if ([row.searchIdentifier isEqual:@"spotifyglass.redesign.visualMode"]) {
+                    visual = row;
+                    NSArray *rows = child.sections.firstObject.rows;
+                    check(layout && [rows indexOfObject:layout] + 1 == [rows indexOfObject:visual], @"Mode follows App layout");
+                }
             }
         }
         [namedSections addObject:link.title];
     }
     check([namedSections isEqual:headings], @"six categories in navigation order");
     checkLayoutSettings(layout);
+    check(visual.choice && visual.choiceNotes.count == 5 && visual.visible, @"five visual modes with descriptions");
     checkOptimizedMode(power);
     // Search the visible language, but keep the stored place independent of it. Reindex the same open
     // page after a look switch, as live search does when settings change.
     BOOL savedLook = SGRedesignedUIStored();
     for (NSNumber *look in @[@NO, @YES]) {
         SGSetEnabled(SGKeyRedesign, look.boolValue);
+        check(visual.visible() == SGRedesignedUIStored(), @"Mode follows the selected UI");
         [index startWithRoot:page];
         SGSettingsHit *audio = [index hitsForQuery:SGL(@"settings.main.audio_effects.title", @"Audio effects")].firstObject;
         check([audio.place isEqual:@[@"page.audioeffects"]] && [audio.trail isEqual:@[headings[2]]],

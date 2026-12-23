@@ -1,4 +1,5 @@
 #import "Core/SGCore.h"
+#import "Redesigned/Navbar/BarTint.h"
 #import "Shared/AppBackground/SGAppBackgroundSettings.h"
 #import "Shared/AppBackground/SGAppBackgroundView.h"
 #import "Redesigned/Theme/SGRTheme.h"
@@ -168,9 +169,17 @@ static __weak id<SGPlayerStateObserver> follower;
 @implementation ThemeState @end
 
 static BOOL themedLaunch(void) { return [NSProcessInfo.processInfo.arguments containsObject:@"themed-launch"]; }
+static NSInteger modeLaunch(void) {
+    for (NSString *arg in NSProcessInfo.processInfo.arguments)
+        if ([arg hasPrefix:@"mode="]) return [[arg substringFromIndex:5] integerValue];
+    return 0;
+}
 @interface ThemeLaunchDefaults : NSObject @end
 @implementation ThemeLaunchDefaults
 + (void)load {
+    if (modeLaunch()) {
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{SGKeyVisualMode:@(modeLaunch())} forName:NSArgumentDomain];
+    }
     if (themedLaunch()) {
         [NSUserDefaults.standardUserDefaults setVolatileDomain:@{SGRKeyAccent:@(-1), SGRKeyAccentAuto:@NO,
             SGRKeyTheme:@{@"active":@"light", @"custom":@[]}} forName:NSArgumentDomain];
@@ -2471,6 +2480,84 @@ static void artwork(NSArray<UIColor *> *samples, NSUInteger index, NSInteger emp
     }];
 }
 
+@interface HarnessSideDrawer_ListPageController : UIViewController
+@end
+@implementation HarnessSideDrawer_ListPageController
+- (UIViewController *)presentingViewController { return self.viewIfLoaded.window.rootViewController; }
+@end
+
+@interface HarnessSideDrawerListCollectionView : UICollectionView
+@end
+@implementation HarnessSideDrawerListCollectionView
+@end
+
+static void checkModeLaunch(UIWindow *window) {
+    NSInteger mode = modeLaunch();
+    HARNESS_CHECK(SGCurrentVisualMode() == mode && SGRThemeEnabled());
+    HARNESS_CHECK(SGBackgroundSelection() == SGBackgroundDefault && SGBackgroundEffectiveMode() == SGBackgroundScene);
+    HARNESS_CHECK(SGModeWallpaper().CGImage != NULL);
+    HARNESS_CHECK((SGRThemeForPage(@"home").style == UIUserInterfaceStyleLight) == (mode == SGModeAeroDay));
+    HARNESS_CHECK(SGRThemeForPage(@"player").style == UIUserInterfaceStyleDark);
+    HARNESS_CHECK(![NSUserDefaults.standardUserDefaults objectForKey:SGRKeyTheme]);
+    HarnessSideDrawer_ListPageController *drawer = [HarnessSideDrawer_ListPageController new];
+    UIView *menu = drawer.view;
+    menu.frame = CGRectMake(0,0,270,600);
+    UICollectionView *list = [[HarnessSideDrawerListCollectionView alloc] initWithFrame:menu.bounds
+        collectionViewLayout:[UICollectionViewFlowLayout new]];
+    UIView *original = [UIView new];
+    list.backgroundView = original;
+    UILabel *label = [UILabel new];
+    label.textColor = UIColor.whiteColor;
+    [menu addSubview:list];
+    [menu addSubview:label];
+    [window addSubview:menu];
+    HARNESS_CHECK(SGBackgroundForRoot(menu) && !SGBackgroundForRoot(list));
+    HARNESS_CHECK(!SGBackgroundForRoot(menu).userInteractionEnabled && list.backgroundView == original);
+    HARNESS_CHECK(rgb(label.textColor) == rgb(SGRThemeForPage(nil).primary));
+    [menu removeFromSuperview];
+    HARNESS_CHECK(!SGBackgroundForRoot(menu));
+    [list removeFromSuperview];
+    [window addSubview:list];
+    HARNESS_CHECK(SGBackgroundForRoot(list) && list.backgroundView == SGBackgroundForRoot(list));
+    [list removeFromSuperview];
+    HARNESS_CHECK(list.backgroundView == original);
+    UIView *art = [[UIView alloc] initWithFrame:CGRectMake(0,0,96,96)];
+    SGRModeFinishCover(art);
+    CALayer *finish = art.layer.sublayers.lastObject;
+    for (int i = 0; i < 30; i++) SGRModeFinishCover(art);
+    HARNESS_CHECK(art.layer.sublayers.count == 1 && art.layer.sublayers.lastObject == finish && finish.contents);
+    HARNESS_CHECK((art.layer.cornerRadius == 48) == (mode == SGModeBubbles));
+    art.bounds = CGRectMake(0,0,60,60);
+    SGRModeFinishCover(art);
+    HARNESS_CHECK(CGRectEqualToRect(finish.frame, art.bounds));
+    SGRModeRemoveReflection(art);
+    HARNESS_CHECK(!finish.superlayer && !art.clipsToBounds && art.layer.cornerRadius == 0);
+    art.bounds = CGRectZero;
+    art.layer.cornerRadius = 5;
+    SGRModeFinishCover(art);
+    SGRModeFinishCover(art);
+    art.bounds = CGRectMake(0,0,44,44);
+    HARNESS_CHECK(art.layer.sublayers.count == 1 && art.layer.sublayers.firstObject.contents == finish.contents);
+    HARNESS_CHECK(art.layer.cornerRadius == SGRModeCoverRadius(44));
+    art.bounds = CGRectMake(0,0,112,56);
+    SGRModeFinishCover(art);
+    HARNESS_CHECK(!art.layer.sublayers.count && art.layer.cornerRadius == 5 && !art.clipsToBounds);
+    art.bounds = CGRectZero;
+    SGRModeFinishCover(art);
+    SGRModeRemoveReflection(art);
+    art.bounds = CGRectMake(0,0,44,44);
+    HARNESS_CHECK(!art.layer.sublayers.count);
+    UIView *play = [[UIView alloc] initWithFrame:CGRectMake(0,0,44,44)];
+    SGRModeControl(play, SGRModePlay, 36);
+    SGRModeControl(play, SGRModePlay, 36);
+    HARNESS_CHECK(play.layer.sublayers.count == 1 && play.subviews.count == 0);
+    SGBackgroundSelect(SGBackgroundSolid);
+    HARNESS_CHECK(SGBackgroundEffectiveMode() == SGBackgroundSolid);
+    SGBackgroundSelect(SGBackgroundDefault);
+    HARNESS_CHECK(SGBackgroundEffectiveMode() == SGBackgroundScene);
+    puts("theme: visual mode launch and reuse passed");
+}
+
 @interface ThemeScene : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -2483,6 +2570,7 @@ static void artwork(NSArray<UIColor *> *samples, NSUInteger index, NSInteger emp
     home.backgroundColor = UIColor.blackColor;
     [self.window makeKeyAndVisible];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (modeLaunch()) { checkModeLaunch(self.window); exit(0); }
         if (themedLaunch()) {
             HARNESS_CHECK(SGRAccentSubstitutionEnabled() && SGRAccentRGB() != SGSpotifyGreen);
             HARNESS_CHECK(rgb(SGRAccentColor()) == rgb(SGRThemeForPage(nil).accent));
