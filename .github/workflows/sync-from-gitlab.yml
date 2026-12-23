@@ -15,6 +15,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # Fetches full git history to prevent merge errors
+          token: ${{ secrets.SYNC_TOKEN }}
 
       - name: Pull from GitLab and push to GitHub
         run: |
