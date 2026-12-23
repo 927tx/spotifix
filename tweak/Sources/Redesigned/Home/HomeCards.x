@@ -15,6 +15,7 @@
 #import "Home.h"
 #import "Redesigned/Kit/SGRFocus.h"
 #import "Redesigned/Theme/SGRTheme.h"
+#import "Redesigned/Kit/SGRModeFinish.h"
 
 // Below this a card's picture is a glyph or a placeholder, not a cover.
 static const CGFloat kCoverMinWidth = 80;
@@ -29,6 +30,13 @@ static void roundCorners(UIView *view, CGFloat radius) {
 
 static void roundCover(UIView *card) {
     UIView *holder = SGRFindByIdentifier(card, @"Encore.ImageView", &kImageKey);
+    if (SGCurrentVisualMode()) {
+        // The shelf can swap in a nested bitmap or an animated cover after layout.
+        // Finish the stable artwork slot once, above all its image variants.
+        if (CGRectIsEmpty(holder.bounds) || holder.bounds.size.width >= 36) SGRModeFinishCover(holder);
+        else SGRModeRemoveReflection(holder);
+        return;
+    }
     if (holder.bounds.size.width < kCoverMinWidth) return;
     for (UIView *sub in holder.subviews) {
         if (![sub isKindOfClass:UIImageView.class]) continue;
@@ -148,10 +156,12 @@ static void style(UIView *button) {
     // Spotify reuses a button across kinds (a tile's became a shelf card on the phone, 2026-10-11): what the other
     // kind put on it comes off first.
     if ([identifier isEqualToString:@"Shortcut.Card.Home"]) {
+        if (SGCurrentVisualMode()) SGRModeRemoveReflection(SGRFindByIdentifier(button, @"Encore.ImageView", &kImageKey));
         SGRHomeContentChanged(button);
         settle(button);
         SGRHomeStyleLargeCard(button);
         CGFloat radius = SGRHomeShortcutGlass() ? SGRHomeTileRadius : SGRRadiusCover;
+        if (SGCurrentVisualMode() == SGModePixelCity || SGAeroMode()) radius = 2;
         roundCorners(button, radius);
         if (button.superview.layer.cornerRadius > 0) roundCorners(button.superview, radius);
         if (SGRHomeShowcase()) recognizeGrid(button);

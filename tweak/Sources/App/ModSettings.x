@@ -7,6 +7,7 @@
 //   UITableView bg #121212: header with an 11pt gray description at (16, 24), 53pt cells with the
 #import <os/lock.h>
 #import "Core/SGPowerMode.h"
+#import "Core/SGVisualMode.h"
 #import <stdatomic.h>
 #import "Core/SGCore.h"
 #import "Core/SGBrand.h"
@@ -258,6 +259,26 @@ static UIViewController *modSettingsPage(void) {
     layout.visible = ^BOOL { return SGRedesignedUIStored(); };
     SGWithTile(layout, @"rectangle.grid.2x2.fill", UIColor.systemIndigoColor);
 
+    NSArray *looks = @[SGL(@"settings.visual_mode.normal", @"Normal"),
+                       SGL(@"settings.visual_mode.day", @"Aero Day"),
+                       SGL(@"settings.visual_mode.night", @"Aero Night"),
+                       SGL(@"settings.visual_mode.pixel", @"Pixel City"),
+                       SGL(@"settings.visual_mode.bubbles", @"Bubbles")];
+    SGModRow *visual = SGChoiceRow(SGL(@"settings.visual_mode.title", @"Mode"), nil, SGKeyVisualMode, looks, SGModeNormal);
+    visual.visible = layout.visible;
+    visual.choiceNotes = @[
+        SGL(@"settings.visual_mode.normal_note", @"Use your usual theme and backgrounds."),
+        SGL(@"settings.visual_mode.day_note", @"Blue skies, silver glass and a green play button."),
+        SGL(@"settings.visual_mode.night_note", @"The same lake under the stars, with deep blue glass."),
+        SGL(@"settings.visual_mode.pixel_note", @"A pixel skyline, gold controls and a segmented progress bar."),
+        SGL(@"settings.visual_mode.bubbles_note", @"Underwater light, round covers and a wavy progress bar.")
+    ];
+    visual.choiceFooter = SGL(@"settings.visual_mode.footer", @"Restart Spotify to apply. Your layout stays the same. Choose Default in Background to see the wallpaper.");
+    visual.chosen = ^(NSInteger index) {
+        if (index != SGCurrentVisualMode()) SGOfferRestart(SGL(@"settings.visual_mode.restart", @"Restart Spotify to apply the new mode."));
+    };
+    SGWithTile(visual, @"sun.horizon.fill", UIColor.systemCyanColor);
+
     SGModRow *language = SGChoiceRow(SGL(@"settings.mod.language.title", @"Language"), nil, SGKeyLanguage,
         @[SGL(@"settings.mod.language.system", @"System"),
           SGL(@"settings.mod.language.english", @"English"),
@@ -291,6 +312,7 @@ static UIViewController *modSettingsPage(void) {
         SGL(@"settings.main.look.summary", @"Appearance, layout, tabs and language"), @"paintpalette.fill", UIColor.systemTealColor, @[
         SGRedesignedUIRow(),
         foundBy(layout, SGRKeyHomeLayout, [layouts componentsJoinedByString:@" "]),
+        foundBy(visual, SGKeyVisualMode, [[looks componentsJoinedByString:@" "] stringByAppendingString:@" Windows 7 Frutiger Aero"]),
         foundByLook(looked, pageRow(SGL(@"settings.main.appearance.title", @"Appearance"), @"paintpalette.fill", UIColor.systemTealColor, ^UIViewController *{ return SGAppearancePage(); }),
                 @"appearance",
                 SGL(@"settings.search.appearance.keywords", @"theme colour color typeface font amoled black dark icon")),
@@ -457,6 +479,10 @@ static UIViewController *modSettingsPage(void) {
             about,
             backup,
     ], nil)];
+    SGModRow *discord = SGLinkRow(SGL(@"settings.main.discord.title", @"Discord"),
+        SGL(@"settings.main.discord.subtitle", @"Join the Spotifix community"), @"https://discord.gg/QwBHfgSM9W");
+    SGWithTile(discord, @"bubble.left.and.bubble.right.fill", SGColorRGB(0x5865F2));
+    [sections addObject:SGSection(nil, @[SGSearchIdentified(discord, @"community.discord")])];
     SGModPage *page = [[SGModPage alloc] initWithTitle:@"Spotifix" intro:nil sections:sections footer:nil];
     // The wordmark under the bar says the name, so the bar does not say it again: the page keeps its title (what reads
     // the controller's still finds it) and only the bar's is empty. Pages pushed from here still go back to "Spotifix".
@@ -502,7 +528,10 @@ static UIViewController *modSettingsPage(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _trackSlot = -1;
-    _icon = [[UIImageView alloc] initWithImage:SGBrandSettingsMark(24)];
+    UIImage *mark = SGBrandSettingsMark(24);
+    if (SGCurrentVisualMode()) mark = [mark imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    _icon = [[UIImageView alloc] initWithImage:mark];
+    if (SGCurrentVisualMode()) _icon.tintColor = UIColor.whiteColor;
     _icon.contentMode = UIViewContentModeScaleAspectFit;
     _title = [UILabel new];
     _title.text = SGL(@"settings.main.entry.title", @"Spotifix");
@@ -708,11 +737,14 @@ static void attachDrawerRow(UICollectionView *list) {
 %hook _TtC23SideDrawer_ListPageImpl18ListViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    SGForEachView(((UIViewController *)self).view, ^(UIView *v) {
-        if (![v isKindOfClass:UICollectionView.class] || !SGClassNamed(v.class, @"SideDrawerListCollectionView")) return;
-        sg_drawerList = v.class;
-        attachDrawerRow((UICollectionView *)v);
+    static char listKey;
+    UIView *root = ((UIViewController *)self).view;
+    UICollectionView *list = (id)SGFindRemembered(root, &listKey, ^BOOL(UIView *v) {
+        return [v isKindOfClass:UICollectionView.class] && SGClassNamed(v.class, @"SideDrawerListCollectionView");
     });
+    if (!list) return;
+    sg_drawerList = list.class;
+    attachDrawerRow(list);
 }
 %end
 
