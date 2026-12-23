@@ -50,6 +50,10 @@ spotifyglass_FILES := $(shell find Sources -name '*.m' -o -name '*.x' -o -name '
 spotifyglass_FILES := $(filter-out Sources/Shared/Flags/SGFlagList.m,$(spotifyglass_FILES))
 spotifyglass_SWIFT_BRIDGING_HEADER := Sources/Shared/SGSwiftBridge.h
 WIREGUARD ?= 0
+SG_PERSONAL ?= 0
+ifeq ($(SG_PERSONAL),1)
+override WIREGUARD := 0
+endif
 ifneq ($(WIREGUARD),1)
 spotifyglass_FILES := $(filter-out Sources/Shared/WireGuard/%,$(spotifyglass_FILES))
 endif
@@ -57,11 +61,11 @@ spotifyglass_CFLAGS := -fobjc-arc -ISources -DSG_VERSION=\"$(SG_VERSION)\" -DSG_
 # The phone driver (Diagnostics/Driver.m) goes only into builds that carry FLEX: scripts/pipeline.sh sets
 # SG_DRIVER=1 for those, and every other build (make release, the release workflow's .deb) leaves it out.
 SG_DRIVER ?= 0
-spotifyglass_CFLAGS += -DSG_DRIVER=$(SG_DRIVER)
+spotifyglass_CFLAGS += -DSG_DRIVER=$(SG_DRIVER) -DSG_PERSONAL=$(SG_PERSONAL)
 spotifyglass_FRAMEWORKS := UIKit AuthenticationServices CoreBluetooth QuartzCore UniformTypeIdentifiers PhotosUI MediaPlayer CoreImage AudioToolbox AVFoundation AVKit CoreMedia CoreVideo CoreHaptics Accelerate CoreMotion CoreML CoreText OSLog Metal ReplayKit ImageIO WebKit
 # zlib unpacks KuGou's KRC lyrics (Shared/LyricsSources/KuGou.m).
 spotifyglass_LIBRARIES := z sqlite3
-spotifyglass_FRAMEWORKS += Vision
+spotifyglass_FRAMEWORKS += Vision BackgroundTasks
 # Runtime swizzling instead of Substrate so the dylib has no extra dependency inside the IPA.
 spotifyglass_LOGOS_DEFAULT_GENERATOR := internal
 
@@ -71,6 +75,15 @@ spotifyglass_LOGOS_DEFAULT_GENERATOR := internal
 # it is a prerequisite of the link and linked in; only the two files using it see its headers.
 SG_AUDIO := ../vendor/audio
 spotifyglass_OBJ_FILES := $(SG_AUDIO)/build/ios/libsgaudio.a
+ifneq ($(strip $(SG_ECHO_ORT)),)
+spotifyglass_OBJ_FILES += $(SG_ECHO_ORT)/libEchoSix.a
+spotifyglass_LIBRARIES += c++
+spotifyglass_FRAMEWORKS += Network
+spotifyglass_CFLAGS += -DSG_ECHO_ORT_REQUIRED=1
+Sources/Shared/MixDJ/EchoSixJob.m_CFLAGS := -isystem $(SG_ECHO_ORT)
+after-stage::
+	@cp "$(SG_ECHO_ORT)/ThirdPartyNotices.txt" "$(THEOS_STAGING_DIR)$(THEOS_PACKAGE_INSTALL_PREFIX)/Library/Application Support/Retrine.bundle/ONNX-ThirdPartyNotices.txt"
+endif
 Sources/Shared/AudioEffects/SGDSPCrossfeed.m_CFLAGS := -isystem $(SG_AUDIO)/libbs2b
 Sources/Shared/AudioEffects/SGDSPLiveprog.m_CFLAGS := -isystem $(SG_AUDIO)/wdl/eel2
 
@@ -136,7 +149,7 @@ $(THEOS_OBJ_DIR)/output-file-map.$(_THEOS_OBJ_FILE_TAG).json: $(THEOS_OBJ_DIR)/.
 .PHONY: sg-link-mode
 $(THEOS_OBJ_DIR)/.link-mode: sg-link-mode
 	@mkdir -p "$(THEOS_OBJ_DIR)"
-	@printf '%s\n' "$(WIREGUARD):$(SG_DRIVER):$(CLOVER)" $(sort $(spotifyglass_FILES)) | cmp -s - "$@" || printf '%s\n' "$(WIREGUARD):$(SG_DRIVER):$(CLOVER)" $(sort $(spotifyglass_FILES)) > "$@"
+	@printf '%s\n' "$(WIREGUARD):$(SG_DRIVER):$(CLOVER):$(SG_ECHO_ORT)" $(sort $(spotifyglass_FILES)) | cmp -s - "$@" || printf '%s\n' "$(WIREGUARD):$(SG_DRIVER):$(CLOVER):$(SG_ECHO_ORT)" $(sort $(spotifyglass_FILES)) > "$@"
 $(THEOS_OBJ_DIR)/spotifyglass.dylib $(THEOS_OBJ_DIR)/spotifyglass.dylib.$(_THEOS_OUT_FILE_TAG).unsigned: private .EXTRA_PREREQS := $(THEOS_OBJ_DIR)/.link-mode
 endif
 

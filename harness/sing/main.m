@@ -1166,6 +1166,7 @@ static void checkFallingBehind(void) {
 @interface SGMockModel : MLModel
 @property double seconds;   // atomic: changed while the worker runs a window
 @property (nonatomic) bool fails;
+@property (nonatomic) bool malformed;
 @property (nonatomic) MLComputeUnits units;
 @property (nonatomic, strong) dispatch_semaphore_t predicted;
 @end
@@ -1182,7 +1183,8 @@ static void checkFallingBehind(void) {
         if (error) *error = [NSError errorWithDomain:@"harness" code:2 userInfo:@{NSLocalizedDescriptionKey: @"the mock copy fails every window"}];
         return nil;
     }
-    MLMultiArray *vocals = [[MLMultiArray alloc] initWithShape:@[@1, @(2 * kSGSingBins), @(kSGSingSTFTFrames), @2] dataType:MLMultiArrayDataTypeFloat32 error:error];
+    NSArray *shape = _malformed ? @[@1] : @[@1, @(2 * kSGSingBins), @(kSGSingSTFTFrames), @2];
+    MLMultiArray *vocals = [[MLMultiArray alloc] initWithShape:shape dataType:MLMultiArrayDataTypeFloat32 error:error];
     [vocals getMutableBytesWithHandler:^(void *bytes, NSInteger size, NSArray<NSNumber *> *strides) { memset(bytes, 0, (size_t)size); }];
     id<MLFeatureProvider> result = vocals ? [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"vocals_spectrum": vocals} error:error] : nil;
     if (result && _predicted) dispatch_semaphore_signal(_predicted);
@@ -1195,6 +1197,24 @@ static SGMockModel *mockCopy(MLComputeUnits units, double seconds) {
     model.units = units;
     model.seconds = seconds;
     return model;
+}
+
+static void checkWarmUpErrors(void) {
+    SGMockModel *model = mockCopy(MLComputeUnitsCPUOnly, 0);
+    for (int malformed = 0; malformed <= 1; ++malformed) {
+        model.fails = !malformed;
+        model.malformed = malformed;
+        NSError *error = nil;
+        @autoreleasepool {
+            CHECK([SGSingSeparator warmUp:model error:&error] < 0, "warm-up rejects %s", malformed ? "invalid shape" : "prediction failure");
+        }
+        if (malformed) {
+            CHECK([error.domain isEqualToString:@"SGSing"] && error.code == 1, "warm-up shape error survives pool drain");
+        } else {
+            CHECK([error.domain isEqualToString:@"harness"] && error.code == 2, "warm-up prediction error survives pool drain");
+        }
+        CHECK([SGSingSeparator warmUp:model error:NULL] < 0, "warm-up can fail without an error destination");
+    }
 }
 
 static void checkPreparePurge(NSURL *url, dispatch_semaphore_t predicted) {
@@ -1214,6 +1234,106 @@ static void checkPreparePurge(NSURL *url, dispatch_semaphore_t predicted) {
     CHECK(SGSingLoaderPreparingSeconds() < 0, "purge abandons the standalone prepare");
     CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && !callbacks && !prepared,
           "purged successful prepare does not invoke the install-prepared callback");
+}
+
+// The live model has its own deadline. Hold the main queue until the timeout
+// and retry have run, so even a quick worker cannot publish between them.
+static void checkStemDeadline(void) {
+    extern void HarnessCaptureLoaderDelay(int64_t), HarnessFireLoaderDelay(void);
+    extern void HarnessLoaderMachine(const char *);
+    __block MLComputeUnits requested = MLComputeUnitsAll;
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0), finish = dispatch_semaphore_create(0);
+    dispatch_semaphore_t warmed = dispatch_semaphore_create(0);
+    __block BOOL hold = NO;
+    NSURL *url = [NSURL fileURLWithPath:@"/EchoStems.mlmodelc"];
+    Method reader = class_getClassMethod(MLModel.class, @selector(modelWithContentsOfURL:configuration:error:));
+    IMP stub = imp_implementationWithBlock(^MLModel *(id cls, NSURL *path, MLModelConfiguration *config, NSError **error) {
+        requested = config.computeUnits;
+        if (hold) {
+            dispatch_semaphore_signal(entered);
+            if (dispatch_semaphore_wait(finish, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return nil;
+            SGMockModel *model = mockCopy(config.computeUnits, 0);
+            model.predicted = warmed;
+            return model;
+        }
+        return nil;
+    });
+    IMP original = method_setImplementation(reader, stub);
+    SGSingLoaderSetForeground(YES);
+    unsigned before = SGSingLoaderAttempts();
+    HarnessCaptureLoaderDelay(120 * NSEC_PER_SEC);
+    SGSingLoaderWant(url, YES);
+    SGSingLoaderWant(url, YES);
+    CHECK(SGSingLoaderFastState() == SGSingFastLoading && SGSingLoaderAttempts() == before + 1,
+          "live stems share one load without a CPU copy");
+    HarnessFireLoaderDelay();
+    CHECK(SGSingLoaderFastState() == SGSingFastTimedOut && SGSingLoaderCurrentState() == SGSingLoaderFailed,
+          "live stems stop waiting after two minutes");
+    SGSingLoaderRelease();
+    SGSingLoaderWant(url, YES);
+    CHECK(SGSingLoaderCurrentState() == SGSingLoaderFailed && SGSingLoaderAttempts() == before + 1,
+          "retry cannot overlap the outstanding compile");
+    CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && !SGSingLoaderSeparator(),
+          "late stem result is discarded");
+    SGSingLoaderRelease();
+    SGSingLoaderWant(url, YES);
+    CHECK(SGSingLoaderAttempts() == before + 2 && waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }),
+          "explicit retry works after the old load returns");
+    CHECK(requested == MLComputeUnitsCPUAndNeuralEngine, "ordinary devices keep the accelerated route");
+    SGSingLoaderRelease();
+    HarnessLoaderMachine("iPhone15,2");
+    NSURL *karaoke = [NSURL fileURLWithPath:@"/separator-light.mlmodelc"];
+    CHECK(!SGSingLoaderPrepareNeural(karaoke, ^(BOOL loaded) {}), "no Neural Engine prewarm on restricted hardware");
+    before = SGSingLoaderAttempts();
+    SGSingLoaderSetForeground(NO);
+    SGSingLoaderWant(url, YES);
+    CHECK(SGSingLoaderAttempts() == before, "no GPU load in the background");
+    SGSingLoaderSetForeground(YES);
+    hold = YES;
+    SGSingLoaderWant(url, YES);
+    CHECK(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)),
+          "foreground GPU model starts to compile");
+    SGSingLoaderSetForeground(NO);
+    dispatch_semaphore_signal(finish);
+    CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && SGSingLoaderCurrentState() == SGSingLoaderIdle &&
+          dispatch_semaphore_wait(warmed, DISPATCH_TIME_NOW) && !SGSingLoaderSeparator(),
+          "leaving the foreground discards late GPU results before warm-up");
+    SGSingLoaderSetForeground(YES);
+    SGSingLoaderWant(url, YES);
+    CHECK(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)),
+          "another foreground GPU setup can start after the prior load finishes");
+    SGSingLoaderSetForeground(NO);
+    SGSingLoaderSetForeground(YES);
+    before = SGSingLoaderAttempts();
+    SGSingLoaderWant(url, YES);
+    CHECK(SGSingLoaderAttempts() == before && !SGSingLoaderError(),
+          "quick unlock waits without failing or starting a duplicate GPU compile");
+    dispatch_semaphore_signal(finish);
+    CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && !SGSingLoaderSeparator() &&
+          dispatch_semaphore_wait(warmed, DISPATCH_TIME_NOW), "an interrupted compile cannot warm after unlock");
+    hold = NO;
+    SGSingLoaderSetForeground(YES);
+    for (NSURL *item in @[url, karaoke]) {
+        requested = MLComputeUnitsAll;
+        SGSingLoaderWant(item, YES);
+        MLComputeUnits expected = [item isEqual:url] ? MLComputeUnitsCPUAndGPU : MLComputeUnitsCPUOnly;
+        CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && requested == expected,
+              "iPhone 14 Pro permits GPU only for live stems and never the Neural Engine for %s", item.lastPathComponent.UTF8String);
+        SGSingLoaderRelease();
+    }
+    SGSingLoaderWant(url, NO);
+    CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && requested == MLComputeUnitsCPUOnly,
+          "explicit CPU-only live separation is respected");
+    SGSingLoaderRelease();
+    HarnessLoaderMachine(NULL);
+    requested = MLComputeUnitsAll;
+    SGSingLoaderWant(url, YES);
+    CHECK(waitFor(10, ^bool { return !SGSingLoaderOutstanding(); }) && requested == MLComputeUnitsCPUOnly,
+          "no accelerator if machine identification failed");
+    SGSingLoaderRelease();
+    HarnessLoaderMachine("Mac");
+    method_setImplementation(reader, original);
+    imp_removeBlock(stub);
 }
 
 // Only replace Core ML's file reader. Exercise the real loader, proof counter, ownership and reload.
@@ -1606,6 +1726,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && (!strcmp(argv[1], "commands") || !strcmp(argv[1], "regressions"))) {
             checkCommands();
             if (!strcmp(argv[1], "regressions")) {
+                checkWarmUpErrors();
                 checkProvenFallback();
                 checkWorkerWake();
                 checkQuietStart();
@@ -1613,6 +1734,8 @@ int main(int argc, char **argv) {
             return sg_failures ? 1 : 0;
         }
         if (argc == 2 && !strcmp(argv[1], "spatial")) {
+            checkStemDeadline();
+            checkWarmUpErrors();
             sg_clock.enabled = true;
             sg_outDir = NSTemporaryDirectory();
             checkClientClock();

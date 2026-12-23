@@ -1,5 +1,6 @@
 #import "EchoStageVoice.h"
 #import "EchoStage.h"
+#import "MixDJVoice.h"
 #import "EchoStageDSP.h"
 
 // AVSpeechSynthesizer can deliver integer or float PCM. Keep a single, bounded
@@ -53,11 +54,18 @@ static AVAudioPCMBuffer *decode(NSData *recording) {
     NSTimeInterval (^_ready)(void);
     void (^_done)(BOOL);
     NSTimer *_motion;
+    BOOL _stageActive;
+    float _fadeVolume;
     NSTimeInterval _end, _fadeStart, _fadeTime;
 }
 
 - (void)stop {
     _done = nil;
+    if (_stageActive) {
+        _stageActive = NO;
+        [NSNotificationCenter.defaultCenter removeObserver:self name:SGEchoStageActivityChanged object:nil];
+        SGEchoStageVoiceActive(NO);
+    }
     _ready = nil;
     [_motion invalidate];
     _motion = nil;
@@ -81,14 +89,39 @@ static AVAudioPCMBuffer *decode(NSData *recording) {
 }
 
 - (void)fade:(NSTimeInterval)seconds {
+    _fadeVolume = _source.volume;
     _fadeStart = CACurrentMediaTime();
     _fadeTime = seconds;
+    if (_stageActive) [self syncMotion];
+}
+
+- (void)syncMotion {
+    [self update];
+    if (_source.volume == 0 || (!SGEchoVoiceTracking() && !_fadeTime)) {
+        [_motion invalidate];
+        _motion = nil;
+    } else if (!_motion) {
+        __weak typeof(self) weak = self;
+        _motion = [NSTimer scheduledTimerWithTimeInterval:1.0 / 40 repeats:YES block:^(NSTimer *tick) {
+            [weak update];
+        }];
+    }
+}
+
+- (void)activityChanged:(NSNotification *)note {
+    if (_stageActive) [self syncMotion];
 }
 
 - (void)update {
     float angle = SGEchoVoiceAngle();
     _source.position = AVAudioMake3DPoint(sinf(angle), 0, -cosf(angle));
-    if (_fadeTime > 0) _source.volume = MAX(0, 1 - (CACurrentMediaTime() - _fadeStart) / _fadeTime);
+    if (_fadeTime > 0) {
+        _source.volume = _fadeVolume * MAX(0, 1 - (CACurrentMediaTime() - _fadeStart) / _fadeTime);
+        if (_source.volume == 0) {
+            [_motion invalidate];
+            _motion = nil;
+        }
+    }
 }
 
 - (void)begin:(NSData *)pcm rate:(double)rate {
@@ -112,6 +145,7 @@ static AVAudioPCMBuffer *decode(NSData *recording) {
         [_engine attachNode:_space];
         [_engine connect:_source to:_space format:mono];
         [_engine connect:_space to:_engine.mainMixerNode format:nil];
+        _source.volume = SGMixDJVoiceGain();
         _source.sourceMode = AVAudio3DMixingSourceModePointSource;
         _source.renderingAlgorithm = AVAudio3DMixingRenderingAlgorithmHRTF;
         _space.reverbParameters.enable = YES;
@@ -132,9 +166,6 @@ static AVAudioPCMBuffer *decode(NSData *recording) {
         NSTimeInterval wait = ready();
         if (!_done) return;
         _end = CACurrentMediaTime() + wait + frames / rate;
-        _motion = [NSTimer scheduledTimerWithTimeInterval:1.0 / 40 repeats:YES block:^(NSTimer *tick) {
-            [weak update];
-        }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weak play];
         });
@@ -149,6 +180,10 @@ static AVAudioPCMBuffer *decode(NSData *recording) {
     if (!_done) return;
     @try {
         if (!_engine.running) { [self finish:NO]; return; }
+        _stageActive = YES;
+        SGEchoStageVoiceActive(YES);
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(activityChanged:) name:SGEchoStageActivityChanged object:nil];
+        [self syncMotion];
         [_source play];
     } @catch (NSException *exception) {
         [self finish:NO];

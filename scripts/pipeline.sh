@@ -11,7 +11,7 @@
 # it and the Watch app's ids to the signing App ID, and sign the Watch app with a profile of its own that covers
 # the Watch.
 #
-# Every icons/NAME.png becomes an alternate icon (icons/README.md).
+# Release builds take their primary and alternate icons from icons/ (icons/README.md).
 #
 # --install signs the folder in place; only an explicit -o *.ipa also builds an archive.
 #
@@ -26,6 +26,7 @@
 # environment on arm64 Linux, where cyan ships no insert_dylib).
 set -euo pipefail
 export WIREGUARD="${WIREGUARD-1}"
+if [ "${SG_PERSONAL-0}" = 1 ]; then export WIREGUARD=0; fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 THEOS="${THEOS:-$HOME/theos}"
@@ -62,6 +63,7 @@ done
 
 KIT_ARG=()
 if [ -n "$PREBUILT" ]; then
+  [ "${SG_PERSONAL-0}" != 1 ] || { echo "Personal settings require a source build. The kit contains the full player UI." >&2; exit 1; }
   [ -d "$PREBUILT" ] || { echo "no such kit: $PREBUILT" >&2; exit 1; }
   PREBUILT="$(cd "$PREBUILT" && pwd)"
   KIT_ARG=(--kit "$PREBUILT")
@@ -187,7 +189,7 @@ elif xcrun --sdk iphoneos --find swiftc >/dev/null 2>&1; then
   EXT_STAMP="$( { cat "$ROOT/scripts/build-extension.sh" "$ROOT/scripts/extension-plist.py" "$ROOT"/extension/LiveActivity/* \
     "$ROOT"/extension/OpenInRetrine/*.{m,plist} "$ROOT"/extension/OpenInRetrine/*.lproj/*.strings \
     "$ROOT"/tweak/Sources/Shared/Navigation/LinkURL.{h,m} \
-    "$ROOT"/tweak/Sources/Shared/LiveActivity/*.swift "$HOST_INFO_PLIST" "$ROOT/icons/Retrine.png"
+    "$ROOT"/tweak/Sources/Shared/LiveActivity/*.swift "$HOST_INFO_PLIST" "$ROOT/icons/Disco_Violet.png"
     (cd "$ROOT" && find extension/OpenInRetrineSafari -type f | LC_ALL=C sort | while IFS= read -r file; do shasum "$file"; done)
     xcodebuild -version; } | shasum | cut -d' ' -f1)"
   if [ "$(cat "$EXT_DIR/.stamp" 2>/dev/null)" = "$EXT_STAMP" ] && [ -d "$EXT_DIR/SpotifyGlassLiveActivity.appex" ] \
@@ -224,7 +226,7 @@ FILES+=("$GROUPS_DYLIB")
 OVERLAY="$WORK/overlay.plist"
 python3 -B "$ROOT/scripts/merge-overlay.py" "$ROOT/plist/liquid-glass.plist" "$HOST_INFO_PLIST" "$OVERLAY"
 # WireGuard's runtime admission accepts only the Spotify images the transport preflight checked.
-WIREGUARD_SCAN="${WIREGUARD_SCAN:-}" python3 -B - "$HOST_INFO_PLIST" "$OVERLAY" <<'PY'
+WIREGUARD_SCAN="${WIREGUARD_SCAN:-}" python3 -B - "$HOST_INFO_PLIST" "$OVERLAY" "$BUNDLE_ID" <<'PY'
 import json, os, plistlib, sys
 with open(sys.argv[1], 'rb') as f:
     host = plistlib.load(f)
@@ -235,6 +237,16 @@ for scheme in ('vitrine', 'retrine'):
     if not any(scheme in item.get('CFBundleURLSchemes', []) for item in types):
         types.append({'CFBundleURLName': scheme, 'CFBundleURLSchemes': [scheme]})
 overlay['CFBundleURLTypes'] = types
+# Allow one user-started Echo job per song. Preserve Spotify's identifiers.
+# Introducing a scheduler list would disable legacy fetch on an older host.
+bundle = sys.argv[3] or host.get('CFBundleIdentifier')
+key = 'BGTaskSchedulerPermittedIdentifiers'
+if bundle and (key in host or 'fetch' not in host.get('UIBackgroundModes', [])):
+    jobs = list(host.get(key, []))
+    echo = bundle + '.echo.stems.*'
+    if echo not in jobs:
+        jobs.append(echo)
+    overlay[key] = jobs
 if os.environ['WIREGUARD_SCAN']:
     overlay['RetrineWireGuardTarget'] = json.loads(os.environ['WIREGUARD_SCAN'])['wireguard_target']
 with open(sys.argv[2], 'wb') as f:

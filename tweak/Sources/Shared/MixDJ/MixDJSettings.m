@@ -14,6 +14,9 @@
 #import "MixDJClaude.h"
 #import "EchoChat.h"
 #import "MixDJTaste.h"
+#import "MixDJTasteBackup.h"
+#import "MixDJTransitions.h"
+#import "Shared/AutoMix/AutoMix.h"
 #import "Shared/AutoMix/SGAutoMixPairs.h"
 
 UIViewController *SGMixDJSettingsPage(void) {
@@ -53,7 +56,7 @@ UIViewController *SGMixDJSettingsPage(void) {
     };
 
     SGPlaybackHeader *header = [[SGPlaybackHeader alloc] initWithTitle:SGL(@"menu.dj", @"DJ")
-        detail:SGL(@"settings.mixdj.intro", @"Pick a vibe or let the DJ follow the song you’re playing.")
+        detail:SGL(@"settings.mixdj.intro", @"Echo follows your playlist by default. You can pick a vibe or follow the current song instead.")
         mark:^UIImage *(BOOL on, CGFloat height) { return SGMixDJBall(on, height); }
         enabled:^BOOL { return SGMixDJOn(); }];
     __weak SGPlaybackHeader *weakHeader = header;
@@ -75,8 +78,8 @@ UIViewController *SGMixDJSettingsPage(void) {
     review.waitsOn = SGKeyMixDJ;
     SGWithTile(review, @"music.note.list", UIColor.systemBlueColor);
 
-    SGModRow *vibe = SGStatActionRow(SGL(@"settings.mixdj.vibe", @"Vibe"), SGL(@"settings.mixdj.vibe_hint", @"One of your Spotify mixes, or none to follow the songs."),
-                                     ^NSString *{ return SGMixDJVibeName() ?: SGL(@"settings.mixdj.follow", @"Follow the song"); }, ^{ SGMixDJShowSheet(); });
+    SGModRow *vibe = SGStatActionRow(SGL(@"settings.mixdj.vibe", @"Vibe"), SGL(@"settings.mixdj.vibe_hint", @"Follow your playlist, follow the song or choose a mix."),
+                                     ^NSString *{ return SGMixDJVibeName() ?: (SGMixDJFollowsPlaylist() ? SGL(@"settings.mixdj.auto_vibe", @"Follow playlist") : SGL(@"settings.mixdj.follow", @"Follow the song")); }, ^{ SGMixDJShowSheet(); });
     SGWithTile(vibe, @"sparkles", SGBrandUltraviolet());
 
     // The artists Not this artist left out, each for about a month, and a way to let one back early.
@@ -113,7 +116,7 @@ UIViewController *SGMixDJSettingsPage(void) {
             if (!SGMixDJTasteRemembered()) return;
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:SGL(@"settings.mixdj.forget_title", @"Forget what the DJ learned?")
                 message:SGL(@"settings.mixdj.forget_hint", @"The DJ forgets which artists and songs you skip, play through or play again, and learns again from your next "
-                        @"picks. Artists in Not for now stay out until their time is up.")
+                        @"picks. Exclusions stay. Backups stop and existing files are kept.")
                 preferredStyle:UIAlertControllerStyleAlert];
             alert.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
             [alert addAction:[UIAlertAction actionWithTitle:SGL(@"common.cancel", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
@@ -137,17 +140,35 @@ UIViewController *SGMixDJSettingsPage(void) {
     sayWhy.waitsOn = SGKeyMixDJ;
     SGWithTile(sayWhy, @"text.bubble.fill", UIColor.systemTealColor);
 
+    SGModRow *technical = SGOptionRow(SGL(@"settings.mixdj.technical", @"Show pick details"),
+        SGL(@"settings.mixdj.technical_hint", @"See the local ranking, tempo and key alongside the DJ’s usual explanation."), SGKeyMixDJTechnical);
+    SGWithTile(technical, @"chart.bar.fill", UIColor.systemIndigoColor);
+
     SGModRow *talk = SGChoiceRow(SGL(@"settings.mixdj.talk", @"Talk"), SGL(@"settings.mixdj.talk_hint", @"The DJ speaks over the music, like a radio DJ."), SGKeyMixDJTalk, SGMixDJTalkChoices(),
                                  SGMixDJTalkSometimes);
     talk.choiceNotes = @[SGL(@"settings.mixdj.silent", @"The DJ stays quiet."),
                          @"Only when you pick a new vibe: \"Alright, time to mix it up…\"",
                          @"New vibes, each new set, and every other song.",
                          @"New vibes and every song the DJ picks."];
+    talk.chosen = ^(NSInteger index) { SGMixDJVoiceSettingsChanged(); reload(); };
     SGWithTile(talk, @"waveform", UIColor.systemTealColor);
+
+    SGModRow *level = SGSliderRow(SGL(@"settings.mixdj.level", @"DJ voice volume"), nil, 0, 100, 5,
+        ^double { return lround(SGMixDJVoiceGain() * 100); }, ^(double value) {
+            BOOL muted = SGMixDJVoiceGain() == 0;
+            SGSetInt(SGKeyMixDJVoiceLevel, lround(value));
+            if (muted != (SGMixDJVoiceGain() == 0)) SGMixDJVoiceSettingsChanged();
+        }, ^NSString *(double value) { return [NSString stringWithFormat:@"%ld%%", lround(value)]; });
+    SGWithTile(level, @"speaker.wave.2.fill", UIColor.systemTealColor);
+    SGModRow *announce = SGOptionRow(SGL(@"settings.mixdj.announce", @"Announce before the transition"),
+        SGL(@"settings.mixdj.announce_hint", @"At your Talk frequency, the iPhone voice names the next pick before the mix if there’s time. Uses no voice credits."), SGKeyMixDJAnnounceBefore);
+    announce.changed = ^(BOOL on) { SGMixDJVoiceSettingsChanged(); };
+    SGWithTile(announce, @"forward.end.fill", UIColor.systemTealColor);
 
     SGModRow *voice = SGStatActionRow(SGL(@"settings.mixdj.voice", @"Voice"), SGL(@"settings.mixdj.voice_hint", @"Each vibe gets its own DJ with a name to suit it."),
                                       ^NSString *{ return SGMixDJVoiceName(); }, ^{ SGMixDJChooseVoice(reload); });
     voice.visible = ^BOOL { return SGMixDJTalkMode() != SGMixDJTalkOff; };
+    level.visible = announce.visible = voice.visible;
     SGWithTile(voice, @"person.wave.2.fill", SGColorRGB(0xFFB340));
 
     SGModRow *eleven = SGStatActionRow(SGL(@"settings.mixdj.eleven", @"ElevenLabs key"), SGL(@"settings.mixdj.eleven_hint", @"A voice that sounds like a person, not a computer."),
@@ -191,11 +212,11 @@ UIViewController *SGMixDJSettingsPage(void) {
 
     // This is also how a listener without Apple Intelligence or a key selects a provider.
     SGModRow *brain = SGChoiceRow(SGL(@"settings.mixdj.brain", @"Brain"), brainNote, SGKeyMixDJBrain, SGMixDJBrainChoices(), SGMixDJBrainAutomatic);
-    brain.choiceNotes = @[SGL(@"settings.mixdj.automatic", @"Apple Intelligence on this iPhone first, Claude when it can't answer well and a key is added."),
+    brain.choiceNotes = @[SGL(@"settings.mixdj.automatic", @"Uses your most recently saved OpenAI or Claude DJ key. Without a key, Echo tries Apple Intelligence."),
                           SGL(@"settings.mixdj.ondevice", @"Apple Intelligence only, song by song. Claude still makes vibes and transitions when asked."),
                           SGL(@"settings.mixdj.claude_only", @"Uses your Claude API key for DJ picks, sets and Ask Echo."),
                           SGL(@"settings.mixdj.openai_only", @"GPT-5.4 mini for DJ picks, sets and Ask Echo. Requires your OpenAI API key.")];
-    brain.choiceFooter = SGL(@"settings.mixdj.brain_hint", @"Choose OpenAI or Claude, then add its API key on the DJ screen. Automatic never uses OpenAI.");
+    brain.choiceFooter = SGL(@"settings.mixdj.brain_hint", @"Choose a provider to add its key or keep using it. API requests may incur charges. Stems stay on this iPhone.");
     brain.chosen = ^(NSInteger index) {
         SGMixDJBrainChanged();
         SGMixDJPrewarmBrain();
@@ -245,17 +266,16 @@ UIViewController *SGMixDJSettingsPage(void) {
         });
     }];
 
-    // Planned only while AutoMix is on too (MixDJTransitions.h), and off until switched on: AutoMix's own chooser plans
-    // them Spotify's way without it. The switch shows with a key, as the model does.
+    // The editor's saved transitions take precedence over Echo's optional cloud plans.
     SGModRow *transitions = SGOptionRow(SGL(@"settings.mixdj.transitions", @"Plan transitions"), SGL(@"settings.mixdj.transitions_hint", @"Let the cloud model plan AutoMix transitions. Uses one API request per new song pair."), SGKeyMixDJTransitions);
-    transitions.visible = ^BOOL { return SGMixDJHasKey(); };
+    transitions.visible = ^BOOL { return SGAutoMixEngineOn() && SGMixDJHasKey(); };
     transitions.changed = ^(BOOL on) { reload(); };
     SGWithTile(transitions, @"arrow.triangle.merge", SGBrandUltraviolet());
     SGWithNew(transitions, @"djPlanTransitions");
 
     // Each pair of songs is planned once and kept (SGAutoMixPairs.h), so a pair heard again costs no request; this
     // has Echo plan them afresh, as after a change to how it plans.
-    SGModRow *replan = SGStatActionRow(SGL(@"settings.mixdj.replan", @"Plan again"), SGL(@"settings.mixdj.replan_hint", @"Clear saved transitions to plan them again."),
+    SGModRow *replan = SGStatActionRow(SGL(@"settings.mixdj.replan", @"Plan again"), SGL(@"settings.mixdj.replan_hint", @"Clear Echo’s plans. Transitions you saved in the editor stay."),
         ^NSString *{
             NSUInteger count = SGAutoMixPairPlannedCount();
             return count ? [NSString stringWithFormat:@"%lu kept", (unsigned long)count] : @"None";
@@ -276,7 +296,7 @@ UIViewController *SGMixDJSettingsPage(void) {
             SGPresentDark(alert);
             [SGTopController() presentViewController:alert animated:YES completion:nil];
         });
-    replan.visible = ^BOOL { return SGMixDJHasKey() && SGFlag(SGKeyMixDJTransitions, NO); };
+    replan.visible = ^BOOL { return SGMixDJPlansTransitions() && SGAutoMixPairPlannedCount() > 0; };
     SGWithTile(replan, @"arrow.clockwise", UIColor.systemGrayColor);
 
     SGModRow *log = SGActionRow(SGL(@"settings.mixdj.log", @"Copy DJ log"), SGL(@"settings.mixdj.log_hint", @"What the DJ asked for and picked this session, to paste into a report."), ^{
@@ -289,12 +309,10 @@ UIViewController *SGMixDJSettingsPage(void) {
     NSString *brainFooter = @"Echo can mix locally without a key. Cloud requests may include your listening preferences, song names, "
                             @"artists, tempo, key and song sections. Ask Echo includes your requests and drafts. "
                             @"Your API keys stay in this iPhone’s Keychain. If the model is unavailable, the DJ keeps mixing locally.";
-    NSString *talkNote = @"The DJ introduces songs and mood changes. Music dips while the DJ talks. "
-                         @"By default your iPhone reads each line. With an ElevenLabs key, each line, including song and artist names, "
-                         @"goes to ElevenLabs and uses your voice credits.";
+    NSString *talkNote = SGL(@"settings.mixdj.voice_note", @"Music dips while Echo speaks. Volume changes apply to the next line. At zero, the music stays up. Early announcements use the iPhone voice. Other new lines can use ElevenLabs credits.");
     SGModPage *page = [[SGModPage alloc] initWithTitle:SGL(@"menu.dj", @"DJ") intro:nil sections:@[
-        SGNotedSection(nil, @[toggle, chat, suggestions, review, vibe, learned, bans, onPlayer, sayWhy], how),
-        SGNotedSection(SGL(@"settings.mixdj.voice", @"Voice"), @[SGEchoStageRow(), talk, voice, eleven, credits, dailyLimit, saved], talkNote),
+        SGNotedSection(nil, @[toggle, chat, suggestions, review, vibe, learned, SGMixDJTasteBackupRow(reload), bans, onPlayer, sayWhy, technical], how),
+        SGNotedSection(SGL(@"settings.mixdj.voice", @"Voice"), @[SGEchoStageRow(), talk, level, announce, voice, eleven, credits, dailyLimit, saved], talkNote),
         SGNotedSection(SGL(@"settings.mixdj.brain", @"Brain"), @[brain, key, model, transitions, replan], brainFooter),
         SGNotedSection(nil, @[log], nil),
     ] footer:nil];
