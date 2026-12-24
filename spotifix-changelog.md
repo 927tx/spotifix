@@ -9,9 +9,14 @@ row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
 ### Features
 
+* On iPhone Duo, unfold to see lyrics or the queue beside the player. In a laptop pose, the controls stay below the fold when there’s room. Albums and playlists can show the cover beside the title in wide windows.
+* All 14 built-in tab effects follow the beat in colors from the album cover. Watch the same beats travel across the mini player. For Cinema effects, adjust Beat response in Clover’s Tab bar settings.
+* Choose from 18 new Home Screen icons in Appearance → App icon, including the standard green Spotify logo, glass and vinyl designs.
+* Word timing first can keep your preferred lyrics and use matching word timings from another enabled source, even when the lines break in different places.
 * Join the Spotifix Discord from the bottom of Spotifix settings.
 * Visual modes now extend to the side drawer and more covers in Search, playlists, albums, artist pages and the queue.
-* Choose Aero Day, Aero Night, Pixel City or Bubbles in Look & navigation → Mode. Restart Spotify to apply the look. Select Normal to bring back your usual theme.
+* Try Night City, Periapsis, Digital Rain, Aurora or Route 66 alongside Aero Day, Aero Night, Pixel City and Bubbles in Look & navigation → Mode. Restart Spotify to apply the look. Select Normal to bring back your usual theme.
+* Choose Metaballs, Ripple, Sheen, Waveform or Orbit Cat in Clover → Tab bar or Tab bar → Tab bar shader. You can also keep Prism, import a compatible Chroma bar shader or choose Off.
 * Open Look & navigation → Clover → Player to explore 20 interactive cinema effects across After Dark, Animation, Drama & Suspense and Sci-Fi.
 * In Wings of Light, tap a wing to start Third Impact. Tap the red sphere to reveal the album cover.
 * Choose Match Player in Clover → Lock Screen to follow your scene. Animated cards show artwork by default. Turn on Trace lyrics (experimental) for word highlights. iOS may start them late.
@@ -22,6 +27,8 @@ row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
 ### Fixes
 
+* The tab bar no longer shows through a docked keyboard. Search completions line up with what you type, and the save circle fits inside the highlighted result.
+* Tab bar effects stay on the tabs and preview for four seconds when selected, even with playback paused. Tap a tab to trigger the effect again.
 * Echo refreshes its picks after a skip and waits for playback to resume before starting a new automatic pick.
 * Translations and backing vocals stay visible with lyric effects on.
 * The sleep timer waits for track details to load before deciding a song or album has ended.
@@ -30,7 +37,13 @@ row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
 ### Performance
 
-* Optimized mode follows Low Power Mode by default. You can change this in Look & navigation. Music and synced lyrics keep playing.
+* Pausing playback now stops animated covers in the mini-player and lists. Hidden Home and Library backgrounds stop their animation and beat analysis.
+* Soft Fluid backgrounds use fewer pixels. Low blur and extra grain keep their original resolution.
+* Lock-screen lyrics prepare a moving clip for the next line only while playing and when iOS has requested the current clip.
+* Optimized mode reduces visual effects when your phone starts warming up or enters Low Power Mode. You can change this in Look & navigation. Music and synced lyrics keep playing.
+* Animated artwork and Fluid backgrounds do less work during playback. Loading artwork and lyrics for the next song waits while your phone is warm.
+* Synced lyrics now default to 60 Hz. Turn on Smooth lyrics for 120 Hz on ProMotion displays. Your existing choice is preserved.
+* Clover’s Automatic setting now uses up to 30 FPS. Choose Quality for up to 60 FPS. Tab bar effects rest when you pause.
 * Clover skips audio analysis for static lyric backgrounds and releases unused effects when Spotify goes into the background.
 
 ## 1.0.0 (2026-12-14)

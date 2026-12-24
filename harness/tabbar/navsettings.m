@@ -14,9 +14,44 @@
 #import "Shared/ShaderPort/SGShaderPort.h"
 
 static __weak UIView *ambientHost;
+static SGPortShader *testEffect;
+static __weak SGPortShader *attachedEffect;
+static SGPortBarLayout measuredBar;
+NSNotificationName const SGShaderPortDidChangeNotification = @"harness.bar.shader";
+BOOL SGShaderPortLibraryLoading(void) { return NO; }
+void SGShaderPortWhenReady(dispatch_block_t ready) { ready(); }
+@implementation SGPortShader
+@dynamic usesSceneVideo, drawsBackground;
+@end
+SGPortShader *SGShaderPortPick(SGShaderPortSpot spot) {
+    HARNESS_CHECK(spot == SGShaderPortSpotTabBar);
+    return testEffect;
+}
+NSString *SGShaderPortPickName(SGShaderPortSpot spot) {
+    return SGShaderPortPick(spot).name ?: @"Off";
+}
+UIViewController *SGShaderPortTabBarPage(void) {
+    UIViewController *page = [UIViewController new];
+    page.title = @"Tab bar effects";
+    return page;
+}
+void SGShaderPortBarLayout(UIView *host, SGPortBarLayout layout) {
+    HARNESS_CHECK(host == ambientHost);
+    measuredBar = layout;
+}
+static void selectEffect(NSString *name) {
+    testEffect = name ? [SGPortShader new] : nil;
+    testEffect.name = name;
+    testEffect.builtInPrism = [name isEqual:@"Prism"];
+    testEffect.bundledTabEffect = name && !testEffect.builtInPrism && ![name isEqual:@"Local import"];
+    testEffect.manifest = @{@"overflow":@0};
+    SGSetEnabled(SGKeyShaderPortAmbience, name != nil);
+    [NSNotificationCenter.defaultCenter postNotificationName:SGShaderPortDidChangeNotification object:@(SGShaderPortSpotTabBar)];
+}
 void SGShaderPortAttach(UIView *host, SGShaderPortSpot spot, BOOL onTop) {
     HARNESS_CHECK(spot == SGShaderPortSpotTabBar && !onTop);
     ambientHost = host.window ? host : nil;
+    attachedEffect = ambientHost ? testEffect : nil;
 }
 
 @class SGHarnessChrome;
@@ -132,10 +167,10 @@ static void adjustBackdrop(UITableView *table, UIView *preview, UIView *root) {
     checkBackdrop(live, 0.5, 0);
     checkBackdrop(sample, 0.5, 0);
     NSIndexPath *shaderPath = [NSIndexPath indexPathForRow:5 inSection:3];
-    UISwitch *shader = (id)[table.dataSource tableView:table cellForRowAtIndexPath:shaderPath].accessoryView;
-    HARNESS_CHECK(shader && !shader.on && !ambientHost);
-    shader.on = YES;
-    [shader sendActionsForControlEvents:UIControlEventValueChanged];
+    UITableViewCell *shader = [table.dataSource tableView:table cellForRowAtIndexPath:shaderPath];
+    HARNESS_CHECK(shader.accessoryType == UITableViewCellAccessoryDisclosureIndicator && !ambientHost);
+    HARNESS_CHECK([((UIListContentConfiguration *)shader.contentConfiguration).secondaryText isEqual:@"Off"]);
+    selectEffect(@"Prism");
     [root layoutIfNeeded];
     HARNESS_CHECK(ambientHost && ambientHost.superview == live && !ambientHost.userInteractionEnabled);
     checkTints(table, preview, root);
@@ -163,8 +198,25 @@ static void adjustBackdrop(UITableView *table, UIView *preview, UIView *root) {
     HARNESS_CHECK(ambientHost && live.subviews.count == 1 && live.layer.sublayers.firstObject.hidden);
     SGSetEnabled(SGRKeyNavbarFade, YES);
     SGRRefreshBarFade();
-    shader.on = NO;
-    [shader sendActionsForControlEvents:UIControlEventValueChanged];
+    selectEffect(@"Orbit Cat");
+    [root layoutIfNeeded];
+    HARNESS_AWAIT(ambientHost.window && measuredBar.tabCount > 0);
+    HARNESS_CHECK(measuredBar.islandCount > 0 && measuredBar.overflow == 0);
+    HARNESS_CHECK(CGRectEqualToRect(ambientHost.frame, ambientHost.superview.bounds));
+    HARNESS_CHECK(!ambientHost.userInteractionEnabled && !ambientHost.layer.mask && ambientHost.superview != live);
+    UIView *canvas = ambientHost;
+    for (NSString *name in @[@"Metaballs", @"Ripple", @"Sheen", @"Waveform"]) {
+        CFTimeInterval previous = measuredBar.interactionAt;
+        selectEffect(name);
+        HARNESS_AWAIT(measuredBar.interactionAt > previous && attachedEffect == testEffect);
+        HARNESS_CHECK(ambientHost == canvas && CGRectEqualToRect(canvas.frame, canvas.superview.bounds));
+        HARNESS_CHECK(CGRectIsEmpty(measuredBar.capsule) && CGRectIsEmpty(measuredBar.cover));
+        HARNESS_CHECK(measuredBar.tabCount && measuredBar.previewUntil == measuredBar.interactionAt + 4);
+    }
+    selectEffect(@"Local import");
+    [root layoutIfNeeded];
+    HARNESS_CHECK(ambientHost.superview == live && ambientHost.layer.mask);
+    selectEffect(nil);
     [root layoutIfNeeded];
     HARNESS_CHECK(!ambientHost);
     checkBackdrop(live, 0.7, 0.42);

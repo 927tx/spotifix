@@ -117,6 +117,8 @@ typedef struct {
     F(time) F(aspect) F(bass) F(deltaTime) F(aspectRatio) F(pixelsPerPoint) F(focus) F(focusRadius) F(clipReady) \
     F(textReady) F(textAspect) F(tilt) F(tiltSmooth) F(levelSmooth) F(bassSmooth) F(pinch) F(sinceTouch) F(tap) \
     F(tapElement) F(elementRects) F(elementStates) F(tapCount) F(newTaps) F(imageReady) F(imagesReady) \
+    F(barLayer) F(barContracted) F(barHandOff) F(barShown) F(barCanvas) F(barRect) F(barTab) F(barPress) \
+    F(barMorph) F(barInfo) F(barTrack) F(barRadii) F(barHits) \
     F(lyricsReady) F(lyricsTiming) F(lyricIndex) F(lyricCount) F(lyricLines) F(lyricWords) F(gyro) F(motion) \
     F(sinceTrackChange) F(trackSeed) F(beat) F(beatCount) F(beatPhase) F(beatConfidence) F(bpm) F(heard) \
     F(safeArea) F(column) F(anchor) F(em) F(timing) F(inBreak) F(dim) F(glow) F(fade) F(backgroundScale) F(key) \
@@ -433,7 +435,8 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     id<MTLTexture> _state, _nextState, _images[4];
     simd_float4 _lyricLines[4], _lyricWords[96];
     float _lyricsTiming, _imageReady[4];
-    BOOL _linePass, _prism;
+    BOOL _linePass, _prism, _bar, _barPalette, _needsCover;
+    uint8_t _barLayers;
     float _textAspect[4];
     NSString *_track;
     NSArray *_labels;
@@ -488,6 +491,27 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     _wantsWordAtlas = _program->_wantsWordAtlas;
     _wantsClip = _program->_wantsClip;
     _wantsText = _program->_wantsText;
+    _bar = shader.spot == SGShaderPortSpotTabBar;
+    _barPalette = _bar && (shader.builtInPrism || shader.bundledTabEffect);
+    _needsCover = _textures.count != 0;
+    if (_bar) {
+        // Bar effects use only a static cover and the shared playback feed.
+        // In particular, never start video or a lyrics request on every page.
+        _wantsClip = _wantsText = _wantsLyrics = _wantsWordAtlas = NO;
+        _needsCover = NO;
+        for (NSString *name in _textures.allValues) {
+            if ([name hasPrefix:@"art"] || [name hasPrefix:@"base"] || [name hasPrefix:@"photo"] ||
+                [@[@"clovercovertexture", @"cloverartworktexture", @"clovercliptexture"] containsObject:name])
+                _needsCover = YES;
+        }
+        if (_uniforms && _program->_layout.barLayer.count) {
+            for (NSString *layer in shader.manifest[@"layers"]) {
+                if ([layer isEqual:@"behind"]) _barLayers |= 1;
+                if ([layer isEqual:@"glass"]) _barLayers |= 2;
+                if ([layer isEqual:@"front"]) _barLayers |= 4;
+            }
+        }
+    }
     _feedback = _program->_feedback;
     _params = shader.params;
     _slot = NSNotFound;
@@ -620,10 +644,15 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     _colors[1] = feed.color0 ?: feed.accent;
     _colors[2] = feed.color1 ?: feed.accent;
     _colors[3] = feed.color2 ?: feed.accent;
+    if (_barPalette) {
+        _colors[1] = feed.barPrimary ?: feed.color0 ?: UIColor.lightGrayColor;
+        _colors[2] = feed.barSecondary ?: feed.color1 ?: _colors[1];
+    }
     if (_image == feed.artwork) return;
     _image = feed.artwork;
     CGImageRef image = _image.CGImage;
-    _artwork = image && _textures.count ? [self texture:image width:512 height:512] : nil;
+    NSUInteger side = _bar ? 128 : 512;
+    _artwork = image && _needsCover ? [self texture:image width:side height:side] : nil;
 }
 
 // A transparent image of the sung line, separate from the karaoke controls and their gestures.
@@ -707,6 +736,59 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     CGContextRelease(ctx);
 }
 
+// Layout IDs and uniform names follow the Workshop contract 1 bar block.
+// Keep the live bar separate from the player layout's approximate text bands.
+static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFrame *frame) {
+    const SGPortBarFrame *bar = frame->bar;
+    const SGPortBarLayout *pieces = &bar->layout;
+    float width = frame->size.width, height = frame->size.height;
+    if (width <= 0 || height <= 0) return;
+    int tabs = MIN(6, MAX(0, pieces->tabCount)), islands = MIN(6, MAX(0, pieces->islandCount));
+    int selected = pieces->selected >= 0 && pieces->selected < tabs ? (int)pieces->selected : -1;
+    CGRect lit = selected >= 0 ? pieces->tabs[selected] : CGRectZero;
+    CGRect bounds = CGRectNull;
+    simd_float4 rects[32] = {}, states[32] = {};
+    float radii[32] = {};
+    for (int i = 0; i < 32; i++) {
+        CGRect rect;
+        BOOL on = NO;
+        if (i == 0) { rect = pieces->capsule; on = frame->playing; }
+        else if (i == 1) rect = pieces->cover;
+        else if (i >= 16 && i < 16 + islands) {
+            rect = pieces->islands[i - 16];
+            on = !CGRectIsEmpty(lit) && CGRectContainsPoint(rect, CGPointMake(CGRectGetMidX(lit), CGRectGetMidY(lit)));
+        } else if (i >= 22 && i < 22 + tabs) {
+            rect = pieces->tabs[i - 22];
+            on = i - 22 == selected;
+        } else if (i == 28 || i == 29) { rect = lit; on = YES; }
+        else continue;
+        if (CGRectIsEmpty(rect)) continue;
+        rects[i] = (simd_float4){CGRectGetMinX(rect)/width, 1-CGRectGetMaxY(rect)/height,
+                                CGRectGetWidth(rect)/width, CGRectGetHeight(rect)/height};
+        states[i] = (simd_float4){1, 0, on, on && i >= 22 ? bar->tab.z : 10000};
+        radii[i] = MIN(CGRectGetWidth(rect), CGRectGetHeight(rect)) * (i == 1 ? .15 : .5);
+        if (i >= 16 && i < 16 + islands && pieces->islandRadii[i - 16] > 0)
+            radii[i] = MIN(radii[i], pieces->islandRadii[i - 16]);
+        if (i == 0 || (i >= 16 && i < 22)) bounds = CGRectUnion(bounds, rect);
+    }
+    if (CGRectIsNull(bounds)) bounds = CGRectMake(0, 0, width, height);
+    writeArray(bytes, &layout->elementRects, (const float *)rects, 128);
+    writeArray(bytes, &layout->elementStates, (const float *)states, 128);
+    writeArray(bytes, &layout->barRadii, radii, 32);
+    writeValue(bytes, &layout->barCanvas, (float[4]){width, height, pieces->overflow, frame->scale});
+    writeValue(bytes, &layout->barRect, (float[4]){CGRectGetMinX(bounds), height-CGRectGetMaxY(bounds),
+                                                 CGRectGetWidth(bounds), CGRectGetHeight(bounds)});
+    writeValue(bytes, &layout->barInfo, (float[4]){tabs, islands, selected, !CGRectIsEmpty(pieces->capsule)});
+    writeValue(bytes, &layout->barTab, (const float *)&bar->tab);
+    writeValue(bytes, &layout->barMorph, (const float *)&bar->morph);
+    writeValue(bytes, &layout->barTrack, (const float *)&bar->track);
+    writeValue(bytes, &layout->barHits, (const float *)&bar->hits);
+    writeValue(bytes, &layout->barPress, (float[4]){selected >= 0 && bar->tab.w ? 22+selected : -1,
+                                                  bar->tab.z, bar->tab.w, 0});
+    writeValue(bytes, &layout->barShown, (float[4]){1});
+    writeValue(bytes, &layout->barContracted, (float[4]){pieces->contracted});
+}
+
 - (void)fill:(SGPortFrame)f bytes:(uint8_t *)bytes {
     const SGPortLayout *layout = &_program->_layout;
     memset(bytes, 0, _program->_uniformBytes);
@@ -714,7 +796,7 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     float level = (f.bass + f.mid + f.treble) / 3;
 #define PUT(key, ...) writeValue(bytes, &layout->key, (const float[4]){__VA_ARGS__})
     PUT(time, f.time);
-    if (_prism) {
+    if (_prism && !_bar) {
         PUT(aspect, width / MAX(1.f, height));
         PUT(bass, f.bass);
         return;
@@ -736,7 +818,10 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     PUT(sinceTouch,f.tapCount ? f.tapAge : 10000);
     PUT(tap,f.tapX,f.tapY,f.tapCount ? f.tapAge : 10000,f.tapStreak);
     PUT(tapElement,-1);
-    if (layout->elementRects.count && width > 0 && height > 0) {
+    if (_bar && f.bar) {
+        fillBar(layout, bytes, &f);
+        PUT(barLayer, !_barLayers || (_barLayers & 1) ? 0 : (_barLayers & 2) ? 1 : 2);
+    } else if (layout->elementRects.count && width > 0 && height > 0) {
         simd_float4 rects[32] = {}, states[32] = {};
         float radius = (f.focusRadius ?: .4f)*MIN(width,height)*.5f;
         float x = radius/width, y = radius/height, bottom = (f.focusY ?: .5f)-y;
@@ -832,11 +917,13 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     PUT(unsungColor, .6, .6, .6, 1);
     const SGPortUniform *colors[] = {&layout->accent, &layout->color0, &layout->color1, &layout->color2};
     const SGPortUniform *aliases[] = {NULL, &layout->color0_, &layout->color1_, &layout->color2_};
+    float cover[3] = {};
     for (int i = 0; i < 4; i++) {
         if (!colors[i]->count && !(i && aliases[i]->count)) continue;
         CGFloat r = .22, g = .8, b = .45, a = 1;
         [_colors[i] getRed:&r green:&g blue:&b alpha:&a];
         float rgba[] = {r, g, b, a};
+        if (_barPalette && i == 1) memcpy(cover, rgba, sizeof(cover));
         writeValue(bytes, colors[i], rgba);
         if (i) writeValue(bytes, aliases[i], rgba);
     }
@@ -845,6 +932,11 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     for (SGPortShaderParam *param in _params) {
         NSUInteger i = param.slot;
         if (param.color && i <= 29) {
+            // The stock tint follows the cover. Preserve a user's custom highlight.
+            if (_barPalette && param.value == param.initial) {
+                memcpy(slots+i, cover, sizeof(cover));
+                continue;
+            }
             unsigned rgb = (unsigned)param.value;
             for (int j=0; j<3; j++) slots[i+j] = ((rgb >> (16-8*j)) & 255)/255.f;
         } else if (i < 32) slots[i] = param.value;
@@ -959,6 +1051,16 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
         [encoder setFragmentSamplerState:self->_sampler atIndex:index];
     }];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // Imported bar layers share the same state, frame and drawable. The
+    // bundled effects each have one layer and take the single draw above.
+    if (pipeline == _program->_pipeline && (_barLayers & (_barLayers-1))) {
+        for (int i = 1; i < 3; i++) {
+            if (!(_barLayers & (1 << i)) || !(_barLayers & ((1 << i)-1))) continue;
+            writeValue(_uniforms.mutableBytes, &_program->_layout.barLayer, (float[4]){i});
+            [encoder setFragmentBytes:_uniforms.bytes length:_uniforms.length atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    }
     [encoder endEncoding];
     return YES;
 }

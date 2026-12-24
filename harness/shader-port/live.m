@@ -576,7 +576,7 @@ static void checkHDR(void) {
     for (NSString *name in @[UIScreenBrightnessDidChangeNotification, NSProcessInfoThermalStateDidChangeNotification,
                               UIAccessibilityReduceTransparencyStatusDidChangeNotification, NSProcessInfoPowerStateDidChangeNotification]) {
         view.display.potentialEDRHeadroom = [name isEqual:UIScreenBrightnessDidChangeNotification] ? 1 : 4;
-        Power.processInfo.thermalState = [name isEqual:NSProcessInfoThermalStateDidChangeNotification] ? NSProcessInfoThermalStateSerious : NSProcessInfoThermalStateNominal;
+        Power.processInfo.thermalState = [name isEqual:NSProcessInfoThermalStateDidChangeNotification] ? NSProcessInfoThermalStateFair : NSProcessInfoThermalStateNominal;
         reducedTransparency = [name isEqual:UIAccessibilityReduceTransparencyStatusDidChangeNotification];
         Power.processInfo.lowPowerModeEnabled = [name isEqual:NSProcessInfoPowerStateDidChangeNotification];
         [center postNotificationName:name object:nil];
@@ -665,6 +665,7 @@ static void checkProfiles(void) {
     id<MTLTexture> lastFrame = layer.texture;
     harnessPlaying = YES;
     [view playerStateDidChange:SGPlayerState()];
+    HARNESS_CHECK(lastClock.preferredFrameRateRange.maximum <= 30);
     HARNESS_CHECK(links == 1 && readers == 1);
     harnessPlaying = NO;
     [view playerStateDidReport:SGPlayerState()];
@@ -682,6 +683,8 @@ static void checkProfiles(void) {
     }
     Power.processInfo.thermalState = NSProcessInfoThermalStateFair;
     [center postNotificationName:NSProcessInfoThermalStateDidChangeNotification object:nil];
+    [view layoutSubviews];
+    HARNESS_CHECK(layer.drawableSize.width == 80);
     HARNESS_CHECK(links == 1 && lastClock.preferredFrameRateRange.maximum == 20);
     Power.processInfo.thermalState = NSProcessInfoThermalStateSerious;
     [center postNotificationName:NSProcessInfoThermalStateDidChangeNotification object:nil];
@@ -708,8 +711,46 @@ static void checkAmbience(void) {
     objc_setAssociatedObject(host, &kViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     view.display = [Screen new];
     view.display.activationState = UISceneActivationStateForegroundActive;
-    HARNESS_AWAIT(links == 1 || view.shader.problem);
-    HARNESS_CHECK(!view.shader.problem && !view.hidden);
+    TestLayer *layer = (TestLayer *)view.layer;
+    layer.render = YES;
+    HARNESS_AWAIT(layer.texture || view.shader.problem);
+    HARNESS_CHECK(!view.shader.problem && !view.hidden && !links && !readers);
+    // A real pick animates while paused. Regular layout and player updates
+    // don't renew its deadline or acquire the spectrum reader.
+    CFTimeInterval tap = CACurrentMediaTime();
+    SGPortBarLayout layout = {.selected = 0, .tabCount = 1, .interactionAt = tap, .previewUntil = tap + .2};
+    SGShaderPortBarLayout(host, layout);
+    HARNESS_CHECK(links == 1 && readers == 0 && lastClock.preferredFrameRateRange.maximum <= 20);
+    [view playerStateDidChange:SGPlayerState()];
+    [view layoutSubviews];
+    HARNESS_CHECK(links == 1 && !readers);
+    HARNESS_AWAIT(CACurrentMediaTime() > layout.previewUntil);
+    [view step:lastClock];
+    drainMain();
+    HARNESS_CHECK(!links && !readers && !view.hidden);
+    SGShaderPortBarLayout(host, layout);
+    HARNESS_CHECK(!links);
+    layout.interactionAt = CACurrentMediaTime();
+    layout.previewUntil = layout.interactionAt + 4;
+    SGShaderPortBarLayout(host, layout);
+    HARNESS_CHECK(links == 1 && !readers);
+    [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationDidEnterBackgroundNotification object:nil];
+    HARNESS_CHECK(!links && !readers && view.hidden);
+    [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
+    drainMain();
+    HARNESS_CHECK(!links && !readers && !view.hidden);
+    id<MTLTexture> still = layer.texture;
+    harnessPlaying = YES;
+    [view playerStateDidChange:SGPlayerState()];
+    HARNESS_CHECK(links == 1 && readers == 1);
+    harnessPlaying = NO;
+    [view playerStateDidChange:SGPlayerState()];
+    [view playerStateDidReport:SGPlayerState()];
+    drainMain();
+    HARNESS_CHECK(!links && !readers && !view.hidden && layer.texture == still);
+    harnessPlaying = YES;
+    [view playerStateDidChange:SGPlayerState()];
+    HARNESS_CHECK(links == 1 && readers == 1);
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     for (int i = 0; i < 5; i++) {
         BOOL *flags[] = {&playerVisible, &covered, &reducedMotion, &reducedTransparency, NULL};
@@ -730,6 +771,7 @@ static void checkAmbience(void) {
     [defaults removeObjectForKey:SGKeyShaderPortAmbience];
     SGShaderPortAttach(host, SGShaderPortSpotTabBar, NO);
     HARNESS_CHECK(!links && !readers && !host.subviews.count);
+    harnessPlaying = NO;
 }
 
 static void checkClipConsumer(UIView *host) {

@@ -12,6 +12,7 @@
 // Tree (trees/home.txt): NavigationUI_TabBarImpl.TabBarView > TabBarCompactView > UIStackView of
 //   ElementContentView<TabBarItemElement>, each with an SPTEncoreIconView and an SPTEncoreLabel.
 #import "Redesigned/Kit/SGRFocus.h"
+#import "Redesigned/Kit/SGRAdaptiveLayout.h"
 #import "Core/SGCore.h"
 #import "Navbar.h"
 #import "BarBackdrop.h"
@@ -27,7 +28,12 @@
 #import "Shared/Player/PlayerEvents.h"
 #import "TabBarRoom.h"
 #import "TabBarLegacy.h"
+#import "TabBarGeometry.h"
 #import "Shared/Navigation/TabItems.h"
+#if SG_CLOVER
+#import "Shared/ShaderPort/SGPortPerformance.h"
+#import "Shared/ShaderPort/SGPortBarLighting.h"
+#endif
 #import <objc/message.h>
 
 static char kBarKey, kApartBarKey, kHostKey, kFadeKey, kItemIconKey;
@@ -66,6 +72,16 @@ static BOOL sg_keepApart;
 
 static void syncBar(UIView *stockBar, SGRTabItemPass *pass);
 static void noteGlassRow(void);
+#if SG_CLOVER
+static CFTimeInterval sg_barInteractionAt, sg_barPreviewUntil;
+static void animateCinemaIcon(SGRSystemTabBar *bar, UITabBarItem *item);
+static void previewBarShader(CFTimeInterval duration) {
+    if (!SGRBarAmbienceEnabled()) return;
+    sg_barInteractionAt = CACurrentMediaTime();
+    sg_barPreviewUntil = sg_barInteractionAt + duration;
+    noteGlassRow();
+}
+#endif
 static BOOL isTabButton(UIView *view);
 static BOOL isLitCopy(UIView *view, UIView *host);
 static UIView *platterOf(UIView *bar);
@@ -649,6 +665,10 @@ static UITabBarItem *itemOfButton(UITabBar *bar, UIView *button) {
     main.pendingSelection = nil;
     BOOL again = item == self.shown;
     self.shown = item;
+#if SG_CLOVER
+    // Reselecting a tab doesn't necessarily cause a layout pass.
+    previewBarShader(1.4);
+#endif
     // On the minimized bar the leading circle brings the whole bar back, as the Music app's does; passed on,
     // the tap would take Spotify's stack back to its root. Minimizing builds the circle's item anew, so it
     // is told by the bar it is on, not by being the item shown before.
@@ -683,6 +703,9 @@ static UITabBarItem *itemOfButton(UITabBar *bar, UIView *button) {
         main.pendingSelection = source;
         confirmSelection(main, source, nil);
     }
+#if SG_CLOVER
+    if (SGRBarAmbienceEnabled()) animateCinemaIcon(self, item);
+#endif
     // Spotify repaints its labels a moment later; a tap it did not take snaps the selection back.
     UIView *stockBar = self.stockBar;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -751,9 +774,52 @@ static UITabBarItem *itemOfButton(UITabBar *bar, UIView *button) {
 @interface SGRTabBarHost : UIView
 // Keep the expanded row's edges available to the card while the tabs become circles.
 @property (nonatomic) CGFloat expandedInset;
+@property (nonatomic) CGRect keyboardOnScreen;
+- (void)updateKeyboardCover;
 @end
 
+static void coverBarFade(UIView *stockBar, BOOL covered);
+
 @implementation SGRTabBarHost
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center removeObserver:self name:UIKeyboardWillHideNotification object:nil];
+    UIWindow *window = self.window;
+    if (!window) return;
+    [center addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillHideNotification object:nil];
+    self.keyboardOnScreen = [window convertRect:window.keyboardLayoutGuide.layoutFrame toCoordinateSpace:window.screen.coordinateSpace];
+    [self updateKeyboardCover];
+}
+
+- (void)keyboardChanged:(NSNotification *)note {
+    UIWindow *window = self.window;
+    if (!window || ([note.object isKindOfClass:UIScreen.class] && note.object != window.screen)) return;
+    NSValue *end = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+    self.keyboardOnScreen = end && ![note.name isEqual:UIKeyboardWillHideNotification] ? end.CGRectValue : CGRectNull;
+    [self updateKeyboardCover];
+}
+
+// A translucent docked keyboard otherwise shows a second row of icons
+// through its bottom strip. Leave detached keyboards and the safe area alone.
+- (void)updateKeyboardCover {
+    UIWindow *window = self.window;
+    if (!window) return;
+    CGRect row = [self convertRect:self.bounds toView:window];
+    CGRect keyboard = self.keyboardOnScreen;
+    if (!CGRectIsNull(keyboard)) keyboard = [window convertRect:keyboard fromCoordinateSpace:window.screen.coordinateSpace];
+    BOOL covered = !CGRectIsEmpty(row) && !CGRectIsEmpty(keyboard) &&
+        CGRectGetHeight(keyboard) > window.safeAreaInsets.bottom + 1 &&
+        CGRectGetMaxY(keyboard) >= CGRectGetMaxY(window.bounds) - 1 &&
+        CGRectGetMinY(keyboard) <= CGRectGetMidY(row) &&
+        CGRectGetWidth(CGRectIntersection(keyboard, row)) >= .9 * CGRectGetWidth(row);
+    if (self.hidden == covered) return;
+    self.hidden = covered;
+    coverBarFade(self.superview, covered);
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
     return (SGBelowiOS26() || SGAeroMode() || SGCurrentVisualMode() == SGModePixelCity) && hit == self ? nil : hit;
@@ -800,13 +866,94 @@ static void logBarOnce(UITabBar *bar) {
 // stock bar's own subview, behind the glass, so it slides away with the bar when a page hides it; Spotify's
 // bar does not clip, or the glass bar would not have stood over the now playing bar before the room was made.
 #if SG_CLOVER
-@interface SGRBarAmbience : UIView
+@interface SGRBarAmbience : UIView <SGPortBarLighting>
+@property (nonatomic) BOOL foreground;
 @end
 
-@implementation SGRBarAmbience
+@implementation SGRBarAmbience {
+    CALayer *_lightMask;
+    CAGradientLayer *_rings[3];
+    UIColor *_lastPrimary, *_lastSecondary;
+}
+
+// Attach to the glass itself, behind the track title and transport buttons.
+// A stale touch rect cannot produce a second capsule on a settings page.
+- (void)sg_clearBarLight {
+    if (_lightMask.superlayer) [_lightMask removeFromSuperlayer];
+}
+
+- (void)sg_displayBarLight:(SGPortBarLight)light feed:(SGShaderPortFeed *)feed {
+    UIView *glass = nil;
+    UIView *card = SGRNowPlayingCardSource(&glass);
+    if (!self.window || glass.window != self.window || card.window != self.window ||
+        !glass.superview || card.hidden || glass.hidden || card.alpha < .01 || glass.alpha < .01 ||
+        CGRectIsEmpty(glass.bounds) || !CGRectIntersectsRect(glass.bounds, [glass convertRect:card.bounds fromView:card])) {
+        [self sg_clearBarLight];
+        return;
+    }
+    CGRect art = SGRNowPlayingVisibleArtwork(glass);
+    if (CGRectIsEmpty(art) || !CGRectContainsPoint(glass.bounds, CGPointMake(CGRectGetMidX(art),CGRectGetMidY(art)))) {
+        [self sg_clearBarLight];
+        return;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!_lightMask) {
+        _lightMask = [CALayer layer];
+        _lightMask.masksToBounds = YES;
+        CAGradientLayer *edge = [CAGradientLayer layer];
+        UIColor *soft = [UIColor colorWithWhite:1 alpha:.13];
+        edge.colors = @[(id)UIColor.whiteColor.CGColor,(id)soft.CGColor,(id)soft.CGColor,(id)UIColor.whiteColor.CGColor];
+        edge.locations = @[@0,@.21,@.79,@1];
+        _lightMask.mask = edge;
+        for (int i=0; i<3; i++) {
+            CAGradientLayer *ring = _rings[i] = [CAGradientLayer layer];
+            ring.type = kCAGradientLayerRadial;
+            ring.startPoint = CGPointMake(.5,.5);
+            ring.endPoint = CGPointMake(1,1);
+            ring.locations = @[@0,@.72,@.88,@.92,@1];
+            [_lightMask addSublayer:ring];
+        }
+    }
+    if (_lightMask.superlayer != glass.layer) [glass.layer addSublayer:_lightMask];
+    if (!CGRectEqualToRect(_lightMask.frame,glass.bounds)) {
+        _lightMask.frame = glass.bounds;
+        _lightMask.mask.frame = _lightMask.bounds;
+    }
+    _lightMask.cornerRadius = glass.layer.cornerRadius ?: CGRectGetHeight(glass.bounds)/2;
+    UIColor *primary = feed.barPrimary ?: feed.color0 ?: UIColor.lightGrayColor;
+    UIColor *secondary = feed.barSecondary ?: feed.color1 ?: primary;
+    if (_lastPrimary != primary || _lastSecondary != secondary) {
+        _lastPrimary = primary;
+        _lastSecondary = secondary;
+        for (int i=0; i<3; i++) {
+            UIColor *sample = i==1 ? secondary : primary;
+            CGFloat r=0,g=0,b=0;
+            [sample getRed:&r green:&g blue:&b alpha:NULL];
+            UIColor *rim = [UIColor colorWithRed:.28+.72*r green:.28+.72*g blue:.28+.72*b alpha:1];
+            id clear = (id)[sample colorWithAlphaComponent:0].CGColor;
+            _rings[i].colors = @[clear,clear,(id)sample.CGColor,(id)rim.CGColor,clear];
+        }
+    }
+    CGFloat w = CGRectGetWidth(glass.bounds);
+    CGFloat start = CGRectGetWidth(art)*.55;
+    for (int i=0; i<3; i++) {
+        CAGradientLayer *ring = _rings[i];
+        float remaining = light.hits[i];
+        if (remaining <= 0) { ring.opacity = 0; continue; }
+        CGFloat r = start+(1-remaining)*w;
+        ring.position = CGPointMake(CGRectGetMidX(art),CGRectGetMidY(art));
+        ring.bounds = CGRectMake(0,0,128,128);
+        ring.affineTransform = CGAffineTransformMakeScale(r/64,r/64);
+        ring.opacity = fminf(1,light.glow*light.hits.w*(.51f+.27f*light.bass+.46f*light.beat)*
+                               fminf(1,remaining*4));
+    }
+    [CATransaction commit];
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.userInteractionEnabled = NO;
+    self.accessibilityElementsHidden = YES;
     self.alpha = .4;
     CAGradientLayer *mask = [CAGradientLayer layer];
     mask.colors = @[(id)UIColor.clearColor.CGColor, (id)UIColor.blackColor.CGColor];
@@ -816,6 +963,7 @@ static void logBarOnce(UITabBar *bar) {
 }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
+    if (!self.window) [self sg_clearBarLight];
     SGShaderPortAttach(self, SGShaderPortSpotTabBar, NO);
 }
 - (void)layoutSubviews {
@@ -829,32 +977,62 @@ static void logBarOnce(UITabBar *bar) {
 @interface SGRBarFade : SGRBarBackdrop
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *placement;
 @property (nonatomic, strong) NSLayoutConstraint *glassTop;
+#if SG_CLOVER
+@property (nonatomic, strong) SGRBarAmbience *ambience;
+#endif
 @end
 
-@implementation SGRBarFade {
-#if SG_CLOVER
-    SGRBarAmbience *_ambience;
-#endif
-}
+@implementation SGRBarFade
 #if SG_CLOVER
 - (void)refresh {
     [super refresh];
-    if (!SGRBarAmbienceEnabled()) {
+    SGPortShader *pick = SGShaderPortPick(SGShaderPortSpotTabBar);
+    // Only the audited, translucent bundled effects may sit over the buttons.
+    // Release the previous surface before moving across the glass.
+    if (!pick || (_ambience && pick.bundledTabEffect != _ambience.foreground)) {
         [_ambience removeFromSuperview];
         _ambience = nil;
-    } else if (!_ambience) {
+    }
+    if (!pick) return;
+    if (!_ambience) {
         _ambience = [[SGRBarAmbience alloc] initWithFrame:self.bounds];
+        if (pick.bundledTabEffect) {
+            _ambience.foreground = YES;
+            _ambience.layer.mask = nil;
+            _ambience.alpha = 1;
+            return;
+        }
         _ambience.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:_ambience];
-    } else if (self.layer.sublayers.lastObject != _ambience.layer) {
-        [self.layer addSublayer:_ambience.layer];
+    } else {
+        if (!pick.bundledTabEffect && self.layer.sublayers.lastObject != _ambience.layer)
+            [self.layer addSublayer:_ambience.layer];
+        // Two effects can share a canvas of exactly the same size. Bind the
+        // new renderer before publishing the geometry, even without a resize.
+        if (_ambience.window) SGShaderPortAttach(_ambience, SGShaderPortSpotTabBar, NO);
     }
+}
+
+- (void)didMoveToSuperview {
+    [super didMoveToSuperview];
+    if (!self.superview && _ambience.foreground) [_ambience removeFromSuperview];
 }
 #endif
 @end
 
 // The now playing card (56), its gap over the bar (8) and 24 more, whether a song is playing or not.
 const CGFloat SGRBarFadeAbovePt = 88;
+
+static void coverBarFade(UIView *stockBar, BOOL covered) {
+    SGRBarFade *fade = objc_getAssociatedObject(stockBar, &kFadeKey);
+    fade.hidden = covered;
+#if SG_CLOVER
+    // The canvas can live under either the fade or the tab host. A hidden
+    // ancestor stops the display link. Recheck eligibility on keyboard exit.
+    if (covered) [fade.ambience sg_clearBarLight];
+    else if (fade.ambience.window) SGShaderPortAttach(fade.ambience, SGShaderPortSpotTabBar, NO);
+#endif
+}
 
 void SGRStyleBarFade(CAGradientLayer *layer) {
     // Eased rather than straight, so the fade has no edge where it starts.
@@ -1159,7 +1337,10 @@ static void syncBar(UIView *stockBar, SGRTabItemPass *pass) {
     }
 
     NSArray<UIView *> *sources = tabItems(stockBar);
-    BOOL canForward = sources.count != 0;
+    // A vertical rail belongs to Spotify. Reuse the stock restoration path
+    // when a previously horizontal bar changes axis during a resize.
+    CGRect bounds = SGRFitHorizontalSafeArea(stockBar, stockBar.bounds);
+    BOOL canForward = sources.count != 0 && bounds.size.width > bounds.size.height;
     for (UIView *source in sources) {
         if (!routeTap(source, NO)) { canForward = NO; break; }
     }
@@ -1252,16 +1433,15 @@ static void syncBar(UIView *stockBar, SGRTabItemPass *pass) {
         [apart removeAllObjects];
     }
     sg_rowApartCount = apart.count;
-    host.expandedInset = bar.legacy ? 0 : SGRIconRowInset(stockBar.bounds.size.width, main.count, apart.count,
+    host.expandedInset = bar.legacy ? 0 : SGRIconRowInset(bounds.size.width, main.count, apart.count,
                                                         hideLabels, stockBar.traitCollection);
     // Minimized, the bar keeps two tabs, glyph only, each on a circle: at the trailing end trailingTab's, on the second
     // bar, and at the leading end the tab it is on, or when that is the trailing one the first other tab of the main
     // bar. With no trailing tab the now playing card has the rest of the row.
     BOOL minimized = SGRTabBarMinimized();
-    CGRect bounds = stockBar.bounds;
     CGFloat width = bounds.size.width;
     CGFloat height = MAX(bounds.size.height, SGRTabBarGlassHeight(bar, stockBar));
-    CGRect frame = CGRectMake(0, CGRectGetMaxY(bounds) - height, width, height);
+    CGRect frame = CGRectMake(CGRectGetMinX(bounds), CGRectGetMaxY(bounds) - height, width, height);
     if (!CGRectEqualToRect(host.frame, frame)) host.frame = frame;
     if (minimized && CGRectIsNull(inlineSlot(stockBar, host, trailing != nil))) {
         detachCard();
@@ -1285,6 +1465,9 @@ static void syncBar(UIView *stockBar, SGRTabItemPass *pass) {
     if (apartBar.hidden) apartBar.sources = nil;
 
     placeFade(stockBar, height);
+    [host updateKeyboardCover];
+    SGRBarFade *fade = objc_getAssociatedObject(stockBar, &kFadeKey);
+    if (fade.hidden != host.hidden) fade.hidden = host.hidden;
     CGRect mainFrame = host.bounds, apartFrame = CGRectZero;
     if (minimized) {
         CGFloat side = SGRBarApartItemWidthPt + 2 * SGRBarPlatterInsetPt;
@@ -1402,6 +1585,34 @@ static UIImageView *glyphView(UIView *button) {
 static BOOL isTabButton(UIView *view) {
     return [view isKindOfClass:UIControl.class] && glyphView(view) != nil;
 }
+
+#if SG_CLOVER
+// Animate the image in place on both copies of the selection lens. The
+// control's frame, title, hit target and UIKit's own spring stay untouched.
+static void animateCinemaIcon(SGRSystemTabBar *bar, UITabBarItem *item) {
+    SGPortShader *effect = SGShaderPortPick(SGShaderPortSpotTabBar);
+    if (!effect.bundledTabEffect || ![effect.collection isEqual:@"Cinema"] || effect.problem ||
+        !bar.window || SGRTabBarMinimized() || SGCloverPaused() || UIAccessibilityIsReduceMotionEnabled() ||
+        UIAccessibilityIsReduceTransparencyEnabled() || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        (bar.window.windowScene && bar.window.windowScene.activationState != UISceneActivationStateForegroundActive)) return;
+    CAKeyframeAnimation *motion = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    motion.additive = YES;
+    motion.duration = .42;
+    motion.keyTimes = @[@0, @.22, @.69, @1];
+    NSMutableArray *frames = [NSMutableArray array];
+    for (NSNumber *weight in @[@0, @1, @-.24, @0]) {
+        CGFloat w = weight.doubleValue, zoom = 1.0 - 0.09*w;
+        CATransform3D pose = CATransform3DMakeTranslation(0, w*1.25, 0);
+        [frames addObject:[NSValue valueWithCATransform3D:CATransform3DScale(pose, zoom, zoom, 1)]];
+    }
+    motion.values = frames;
+    motion.calculationMode = kCAAnimationCubic;
+    SGForEachView(bar.legacy ?: (UIView *)bar, ^(UIView *v) {
+        if (!isTabButton(v) || itemOfButton(bar, v) != item) return;
+        [glyphView(v).layer addAnimation:motion forKey:@"spotifix.cinema.icon"];
+    });
+}
+#endif
 
 // Whether a view of the host is drawn: neither it nor a view above it hidden or clear.
 static BOOL isShownIn(UIView *view, UIView *host) {
@@ -1888,6 +2099,103 @@ static UIView *platterOf(UIView *bar) {
     return widest;
 }
 
+#if SG_CLOVER
+// Use UIKit's unhighlighted button row. The second copy is animated by the
+// selection lens and would shift a tab's anchor while the finger moves.
+static NSArray<UIView *> *shaderButtons(SGRSystemTabBar *bar) {
+    if (bar.legacy || bar.items.count < 2) return nil;
+    UIView *first = SGFirstView(bar, ^BOOL(UIView *view) {
+        return isTabButton(view) && !isLitCopy(view, bar);
+    });
+    if (!first) return nil;
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
+    for (UIView *view in first.superview.subviews) if (isTabButton(view)) [buttons addObject:view];
+    return buttons.count == bar.items.count ? buttons : nil;
+}
+
+// Sample the two live platters only after UIKit has finished the layout pass.
+// Geometry and selection travel with the bar, without a second display link.
+static void appendShaderTabs(SGPortBarLayout *layout, UIView *canvas, SGRSystemTabBar *bar) {
+    NSUInteger count = bar.items.count;
+    if (!count || bar.hidden || bar.alpha < .01 || !bar.window) return;
+    UIView *pane = bar.legacy ?: platterOf(bar);
+    if (pane && (pane.hidden || pane.alpha < .01)) return;
+    // UIKit can defer building the private platter until after the first pass.
+    CGRect rect = pane && !CGRectIsEmpty(pane.bounds) ? [canvas convertRect:pane.bounds fromView:pane]
+        : [canvas convertRect:CGRectInset(bar.bounds, SGRBarPlatterInsetPt, 0) fromView:bar];
+    if (CGRectIsEmpty(rect)) return;
+    NSInteger island = layout->islandCount++;
+    layout->islands[island] = rect;
+    if (bar.legacy && SGCurrentVisualMode() == SGModePixelCity) layout->islandRadii[island] = 2;
+    else if (bar.legacy && SGAeroMode()) layout->islandRadii[island] = 18;
+    else layout->islandRadii[island] = pane.layer.cornerRadius;
+    NSArray<UIView *> *buttons = shaderButtons(bar);
+    CGFloat width = rect.size.width;
+    BOOL rtl = bar.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    for (NSUInteger i = 0; i < count && layout->tabCount < 6; i++) {
+        NSUInteger j = rtl ? count - 1 - i : i;
+        BOOL native = bar.legacy && count > 1 && count <= 4;
+        CGFloat slot = native ? SGRTabNativeSlotWidth(width, count) : width / count;
+        CGFloat x = native ? SGRTabNativeSlotCenter(width, count, j) : (j + 0.5) * slot;
+        if (buttons) {
+            UIView *button = buttons[i];
+            CGRect frame = [canvas convertRect:button.bounds fromView:button];
+            CGFloat center = CGRectGetMidX(frame) - rect.origin.x;
+            if (frame.size.width > 0 && center > 0 && center < width) {
+                x = center;
+                slot = MIN(frame.size.width, 2 * MIN(x, width - x));
+            }
+        }
+        if (bar.items[i] == bar.selectedItem) layout->selected = layout->tabCount;
+        layout->tabs[layout->tabCount++] = CGRectMake(rect.origin.x + x - slot/2, rect.origin.y, slot, rect.size.height);
+    }
+}
+
+static BOOL shaderPieceVisible(UIView *view, UIWindow *window) {
+    if (view.window != window || CGRectIsEmpty(view.bounds)) return NO;
+    CGRect rect = [view convertRect:view.bounds toView:window];
+    for (UIView *v = view; v; v = v.superview) {
+        if (v.hidden || v.alpha < .01) return NO;
+        if (v.clipsToBounds) rect = CGRectIntersection(rect, [v convertRect:v.bounds toView:window]);
+    }
+    return CGRectIntersectsRect(rect, window.bounds);
+}
+
+static void layoutBarShader(UIView *stockBar, UIView *host) {
+    SGRBarFade *fade = objc_getAssociatedObject(stockBar, &kFadeKey);
+    SGRBarAmbience *canvas = fade.ambience;
+    if (!canvas || !host.window) return;
+    SGPortShader *pick = SGShaderPortPick(SGShaderPortSpotTabBar);
+    if (!pick || canvas.foreground != pick.bundledTabEffect) return;
+    SGPortBarLayout layout = {.selected = -1, .contracted = SGRTabBarMinimized(),
+        .interactionAt = sg_barInteractionAt, .previewUntil = sg_barPreviewUntil};
+    if (pick.builtInPrism) {
+        SGShaderPortBarLayout(canvas, layout);
+        return;
+    }
+    // Spotify keeps the mini player's touch frame during transitions and on
+    // pages where it is hidden. Only imports consume the optional card geometry.
+    if (!pick.bundledTabEffect && canvas.window) {
+        UIView *glass = nil;
+        UIView *card = SGRNowPlayingCardSource(&glass);
+        if (shaderPieceVisible(card, canvas.window) && shaderPieceVisible(glass, canvas.window)) {
+            layout.capsule = [canvas convertRect:glass.bounds fromView:glass];
+            CGRect cover = SGRNowPlayingVisibleArtwork(canvas);
+            if (CGRectIntersectsRect(layout.capsule, cover)) layout.cover = cover;
+        }
+    }
+    if (pick.bundledTabEffect) {
+        if (!CGRectEqualToRect(canvas.frame, host.bounds)) canvas.frame = host.bounds;
+        if (canvas.superview != host) [host addSubview:canvas];
+        else if (host.subviews.lastObject != canvas) [host bringSubviewToFront:canvas];
+    }
+    if (!canvas.window) return;
+    appendShaderTabs(&layout, canvas, objc_getAssociatedObject(stockBar, &kBarKey));
+    appendShaderTabs(&layout, canvas, objc_getAssociatedObject(stockBar, &kApartBarKey));
+    SGShaderPortBarLayout(canvas, layout);
+}
+#endif
+
 // Coalesce layout passes before telling the card about changed row or slot edges.
 static void noteGlassRow(void) {
     static BOOL pending;
@@ -1909,9 +2217,13 @@ static void noteGlassRow(void) {
         moved |= !CGRectIsNull(slot) && !CGRectIsNull(sg_inlineSlot)
             && (fabs(CGRectGetMinX(slot) - CGRectGetMinX(sg_inlineSlot)) >= 0.5 || fabs(CGRectGetMaxX(slot) - CGRectGetMaxX(sg_inlineSlot)) >= 0.5);
         sg_inlineSlot = slot;
-        if (!moved) return;
-        sg_glassRow = row;
-        SGRNowPlayingBarFollowTabBar();
+        if (moved) {
+            sg_glassRow = row;
+            SGRNowPlayingBarFollowTabBar();
+        }
+#if SG_CLOVER
+        layoutBarShader(stockBar, host);
+#endif
     });
 }
 
@@ -2015,6 +2327,14 @@ static void itemDidLayOut(UIView *item) {
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+#if SG_CLOVER
+    [NSNotificationCenter.defaultCenter addObserverForName:SGShaderPortDidChangeNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if (note.object && ![note.object isEqual:@(SGShaderPortSpotTabBar)]) return;
+            SGRRefreshBarFade();
+            if (note.object) previewBarShader(4);
+        }];
+#endif
     for (NSString *name in @[SGPlayerTransitionNotification, SGPlayerTransitionEndedNotification]) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil
                                                    usingBlock:^(NSNotification *note) { playerTransition(note); }];

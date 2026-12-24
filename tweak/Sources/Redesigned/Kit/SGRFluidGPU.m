@@ -50,7 +50,7 @@ static const float kHeldZoom = 1.25f;
 static const double kBreathPeriod = 3.5;
 const CFTimeInterval SGRFluidCoverFadeDuration = 0.8;
 enum { kFirstFailureLimit = 3, kAcquireMissLimit = 30 };
-static const double kDrawFramesPerSecond = 30;
+static const float kTransitionFPS = 30, kSteadyFPS = 20;
 // The blur works on a picture small enough that its Gaussian spans about this many texels: the Music app blurs 160 pt,
 // which leaves nothing finer than tens of points, so a picture of 16 pt texels holds all of it. Drawn a quarter of the
 // drawable as before, a 160 pt blur took 241 taps a texel each way; here about 51 taps fold into 27 reads.
@@ -602,6 +602,7 @@ static id<MTLTexture> target(NSUInteger width, NSUInteger height) {
 - (void)setGrain:(float)grain {
     if (grain == _grain) return;
     _grain = grain;
+    [self fit];
     _dirty = YES;
     [self update];
 }
@@ -623,6 +624,7 @@ static id<MTLTexture> target(NSUInteger width, NSUInteger height) {
 - (void)setBlur:(float)blur {
     if (blur == _blur) return;
     _blur = blur;
+    [self fit];
     _dirty = YES;
     [self update];
 }
@@ -656,9 +658,15 @@ static id<MTLTexture> target(NSUInteger width, NSUInteger height) {
     [self fit];
 }
 
+// Only the final, already blurred background is stretched. Leave the source textures,
+// the blur radius in points and the finer detail of custom grain or low blur alone.
+static CGSize outputSize(CGSize bounds, CGFloat scale, float blur, float grain) {
+    if (blur >= 0.5f && grain <= 1) scale *= 0.5;
+    return CGSizeMake(MAX(1, round(bounds.width * scale)), MAX(1, round(bounds.height * scale)));
+}
+
 - (void)fit {
-    CGSize bounds = self.bounds.size;
-    CGSize size = CGSizeMake(MAX(1, round(bounds.width * self.contentsScale)), MAX(1, round(bounds.height * self.contentsScale)));
+    CGSize size = outputSize(self.bounds.size, self.contentsScale, _blur, _grain);
     if (CGSizeEqualToSize(size, _wantedSize)) return;
     _wantedSize = size;
     if (!_acquiring) self.drawableSize = size;
@@ -690,23 +698,27 @@ static float easeInOut(float x) {
     memcpy(_history[3], levels, sizeof(float) * 3);
 }
 
-// Each new reading of the music into the last four, in order (each taken once, as the Music app's main queue takes
-// each report), then one of its frames of the peak and the follow: the peak let down by its share of itself, held up
-// to the average of the last four, and followed half way. Paused, no readings come: the average of the last four
-// holds, and so does what the music had grown, as the Music app's does.
-- (void)hear {
+// Keep the original 30 Hz peak decay and follow time even when we skip draws.
+- (void)hearAfter:(CFTimeInterval)step {
     uint64_t readings = SGMusicSpectrumReadings();
     if (!_moving || _reading > readings) _reading = readings;
     for (; _reading < readings; _reading++) {
         float levels[3];
         if (SGMusicSpectrumReading(_reading, levels)) [self take:levels];
     }
+    float frames = step > 0 ? (float)(step * kTransitionFPS) : 1;
+    float response = 1 - exp2f(-frames);
     for (int b = 0; b < 3; b++) {
         float average = 0;
         for (int k = 0; k < 4; k++) average += kHistoryWeight[k] * _history[k][b];
-        _peak[b] = MAX(_peak[b] - _peak[b] * kPeakFall[b], average);
-        _follow[b] += 0.5f * (_peak[b] - _follow[b]);
+        float decayed = _peak[b] * powf(1 - kPeakFall[b], frames);
+        _peak[b] = MAX(decayed, average);
+        _follow[b] += response * (_peak[b] - _follow[b]);
     }
+}
+
+- (float)drawRate {
+    return _moving && _settle >= 1 && _progress >= 1 ? kSteadyFPS : kTransitionFPS;
 }
 
 // The field owns playback, accessibility and power holds. Only the finite settle/fade
@@ -736,7 +748,7 @@ static float easeInOut(float x) {
         SGRFluidTicker *ticker = [SGRFluidTicker new];
         ticker.layer = self;
         _link = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
-        _link.preferredFrameRateRange = CAFrameRateRangeMake(15, 120, kDrawFramesPerSecond);
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(15, 120, self.drawRate);
         _last = 0;
         [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         if (_renderingChanged) _renderingChanged();
@@ -744,6 +756,8 @@ static float easeInOut(float x) {
         [_link invalidate];
         _link = nil;
         if (_renderingChanged) _renderingChanged();
+    } else if (_link && _link.preferredFrameRateRange.preferred != self.drawRate) {
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(15, 120, self.drawRate);
     }
 }
 
@@ -753,12 +767,12 @@ static float easeInOut(float x) {
         return;
     }
     CFTimeInterval now = link.timestamp;
-    if (_acquiring || _firstPending || (_last > 0 && now - _last + 1e-6 < 1.0 / kDrawFramesPerSecond)) return;
+    if (_acquiring || _firstPending || (_last > 0 && now - _last + 1e-6 < 1.0 / self.drawRate)) return;
     CFTimeInterval step = _last > 0 ? MIN(0.1, now - _last) : 0;
     _last = now;
     if (_moving) _time += step * _rate;
     _settle = (float)MAX(0.0, MIN(1.0, _settle + (_moving ? step : -step) / kSettleClock));
-    [self hear];
+    [self hearAfter:step];
     if (_progress < 1) {
         _progress = (float)fmin(1, fmax(0, (now - _fadeStart) / SGRFluidCoverFadeDuration));
         if (_progress >= 1) {
@@ -803,10 +817,11 @@ static float easeInOut(float x) {
     if (_fromPicture && !_from) _from = textureOf(_fromPicture);
     if (!_to) return NO;
     CGSize drawable = self.drawableSize;
-    // The picture's size: as small as keeps the blur about kBlurTexels across, never under a sixteenth of the drawable.
-    float sigmaDrawable = kBlurPoints * _blur * (float)self.contentsScale;
-    NSUInteger divisor = MIN(kMostDivisor, MAX(kLeastDivisor, (NSUInteger)floorf(sigmaDrawable / kBlurTexels)));
-    NSUInteger qw = MAX((NSUInteger)4, (NSUInteger)drawable.width / divisor), qh = MAX((NSUInteger)4, (NSUInteger)drawable.height / divisor);
+    // Keep the copy and blur passes in the same units regardless of the final drawable's resolution.
+    CGFloat width = round(bounds.size.width * self.contentsScale), height = round(bounds.size.height * self.contentsScale);
+    float sigmaFull = kBlurPoints * _blur * (float)self.contentsScale;
+    NSUInteger divisor = MIN(kMostDivisor, MAX(kLeastDivisor, (NSUInteger)floorf(sigmaFull / kBlurTexels)));
+    NSUInteger qw = MAX((NSUInteger)4, (NSUInteger)width / divisor), qh = MAX((NSUInteger)4, (NSUInteger)height / divisor);
     if (!_copies || _copies.width != qw || _copies.height != qh) {
         id<MTLTexture> copies = target(qw, qh), across = target(qw, qh), blurred = target(qw, qh);
         if (!copies || !across || !blurred) return NO;
@@ -876,9 +891,9 @@ static float easeInOut(float x) {
     [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawn];
     [encoder endEncoding];
 
-    // The blur: kBlurPoints on screen, in the picture's texels (it is 1 / divisor of the drawable), out to 2.5 sigma
+    // The blur: kBlurPoints on screen, in the picture's texels, out to 2.5 sigma
     // (what is left past it weighs under 2% of the kernel).
-    float sigma = MAX(0.5f, sigmaDrawable / (float)(drawable.width / qw));
+    float sigma = MAX(0.5f, sigmaFull / (float)(width / qw));
     if (_kernelSigma != sigma) {
         _kernelSigma = sigma;
         _kernel = blurKernel(sigma);
@@ -992,8 +1007,8 @@ static float easeInOut(float x) {
     simd_float4 crop = simd_make_float4((rect.origin.x - bounds.origin.x) / bounds.size.width,
                                       (rect.origin.y - bounds.origin.y) / bounds.size.height,
                                       bounds.size.width / rect.size.width, bounds.size.height / rect.size.height);
-    // At minimum blur a cell is wider than sigma. Average 8×8 samples *after* the mesh, grade and shade.
-    enum { inkMip = 3 };
+    // Average after the mesh, grade and shade. Only sharper fields need 8×8 samples per cell.
+    NSUInteger inkMip = _blur >= 0.5f ? 2 : 3;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat
         width:kInkColumns << inkMip height:kInkRows << inkMip mipmapped:YES];
     desc.mipmapLevelCount = inkMip + 1;
