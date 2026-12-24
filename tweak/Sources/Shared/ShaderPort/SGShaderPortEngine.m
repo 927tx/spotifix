@@ -15,17 +15,26 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
-SGPortFrame SGPortSnapshot(CGSize size, CGFloat scale) {
-    SPTPlayerState *state = SGPlayerState();
-    NSString *uri = SGURIString(state.track.URI);
+// One player snapshot per frame. The shipped bars only need playback
+// status and track identity, even when both pieces of glass are visible.
+static SGPortFrame portSnapshotForState(CGSize size, CGFloat scale, SPTPlayerState *state, NSString *uri, BOOL playing, BOOL bar) {
     SGPortFrame frame = {
-        .size = size, .scale = scale, .position = state.position, .duration = state.duration,
-        .playing = state.isPlaying && !state.isPaused, .rate = state.playbackSpeed,
-        .reduceMotion = UIAccessibilityIsReduceMotionEnabled(), .focusLine = -1,
-        .isTablet = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad,
+        .size = size, .scale = scale, .playing = playing, .focusLine = -1,
         .trackSeed = (uri.hash & 0xffffff) / 16777216.f,
     };
+    if (!bar) {
+        frame.position = state.position;
+        frame.duration = state.duration;
+        frame.rate = state.playbackSpeed;
+        frame.reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+        frame.isTablet = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    }
     return frame;
+}
+
+SGPortFrame SGPortSnapshot(CGSize size, CGFloat scale) {
+    SPTPlayerState *state = SGPlayerState();
+    return portSnapshotForState(size, scale, state, SGURIString(state.track.URI), state.isPlaying && !state.isPaused, NO);
 }
 
 SGShaderPortFeed *SGShaderPortCurrentFeed(void) {
@@ -150,7 +159,7 @@ static BOOL lyricsCoverPlayer(UIWindow *window) {
     SGPortBarFrame _bar;
     SGBarBeats _barBeats;
     BOOL _musicBar;
-    SGPortShaderParam *_barSpeed, *_barGlow, *_barResponse;
+    SGPortShaderParam *_barSpeed, *_barResponse;
     CFTimeInterval _selectedAt, _morphAt, _playChangedAt, _barPreviewUntil;
     BOOL _hasBarLayout, _barPlaying, _hasPlaybackState;
 }
@@ -164,7 +173,6 @@ static BOOL lyricsCoverPlayer(UIWindow *window) {
     if (_musicBar) {
         for (SGPortShaderParam *p in shader.params) {
             if ([p.identifier isEqual:@"speed"]) _barSpeed = p;
-            if ([p.identifier isEqual:@"light"]) _barGlow = p;
             if ([p.identifier isEqual:@"response"]) _barResponse = p;
         }
     }
@@ -427,12 +435,11 @@ static BOOL lyricsCoverPlayer(UIWindow *window) {
         _beatAt = _pulse = _beats = _bpm = 0;
         memset(_levels, 0, sizeof(_levels));
         if (needed) _analysis = SGRShaderSound(0, (float[SGPortBands]){}, NULL, NULL);
-        else if ([self.superview conformsToProtocol:@protocol(SGPortBarLighting)])
-            [(id<SGPortBarLighting>)self.superview sg_clearBarLight];
     }
     _audioActive = needed;
     SGRNeedSpectrumReader(needed);
-    if (_renderer.wantsDetailedAudio) SGRShaderDetailReader(needed);
+    if (_renderer.wantsDetailedAudio)
+        SGRShaderDetailReader(needed, _renderer.wantsSpectrum || _renderer.wantsKeys, _renderer.wantsSound);
 }
 
 - (void)stopInputs {
@@ -466,6 +473,11 @@ static BOOL lyricsCoverPlayer(UIWindow *window) {
     if (_link) SGLog(@"shader port: %@ display link invalidated at frame %u", _shader.identifier, _index);
 #endif
     _link = nil;
+    if (_musicBar && _backdrop) {
+        [_backdrop removeFromSuperlayer];
+        _backdrop = nil;
+        _bar.miniPlayer = CGRectZero;
+    }
 }
 
 - (void)stop {
@@ -695,6 +707,56 @@ static void configureOutput(CAMetalLayer *layer, BOOL extended) {
     [self requestFrame];
 }
 
+// The bars belong to different UIKit hierarchies. Project the real glass
+// into this frame, including the gap, even when the player moves inline.
+- (id<CAMetalDrawable>)miniPlayerFor:(SGPortFrame *)frame {
+    _bar.miniPlayer = CGRectZero;
+    id<SGPortBarLighting> host = (id)self.superview;
+    BOOL visible = _link && (!_shader.bundledTabEffect || _bar.layout.islandCount);
+    UIView *glass = visible && [host conformsToProtocol:@protocol(SGPortBarLighting)] ? [host sg_miniPlayerGlass] : nil;
+    CGRect rect = CGRectZero;
+    if (glass && glass.window == self.window && shaderVisible(glass)) {
+        CALayer *shown = glass.layer.presentationLayer, *canvas = self.layer.presentationLayer;
+        rect = shown && canvas ? [shown convertRect:shown.bounds toLayer:canvas]
+                               : [self convertRect:glass.bounds fromView:glass];
+    }
+    if (CGRectIsEmpty(rect) || !CGRectIntersectsRect(rect, [self convertRect:self.window.bounds fromView:self.window])) {
+        [_backdrop removeFromSuperlayer];
+        _backdrop = nil;
+        return nil;
+    }
+    if (!_backdrop) {
+        _backdrop = [CAMetalLayer layer];
+        _backdrop.device = _renderer.device;
+        _backdrop.opaque = NO;
+        configureOutput(_backdrop, _extended);
+    }
+    CGSize size = glass.bounds.size;
+    // Only the light behind the controls is downsampled. Its viewport
+    // still projects to the same point coordinates as the tab row.
+    CGFloat scale = MIN(frame->scale, _limits.miniScale);
+    CGSize pixels = CGSizeMake(MAX(1,round(size.width*scale)), MAX(1,round(size.height*scale)));
+    CGFloat radius = glass.layer.cornerRadius;
+    if (_backdrop.superlayer != glass.layer || !CGRectEqualToRect(_backdrop.frame,glass.bounds) ||
+        !CGSizeEqualToSize(_backdrop.drawableSize,pixels) || _backdrop.cornerRadius != radius) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (_backdrop.superlayer != glass.layer) [glass.layer addSublayer:_backdrop];
+        _backdrop.frame = glass.bounds;
+        _backdrop.cornerRadius = radius;
+        _backdrop.cornerCurve = glass.layer.cornerCurve;
+        _backdrop.masksToBounds = YES;
+        if (!CGSizeEqualToSize(_backdrop.drawableSize,pixels)) _backdrop.drawableSize = pixels;
+        [CATransaction commit];
+    }
+    id<CAMetalDrawable> drawable = [_backdrop nextDrawable];
+    if (drawable) {
+        _bar.miniPlayer = rect;
+        _bar.miniRadius = radius;
+    }
+    return drawable;
+}
+
 // The stage is between the title and scrubber. Its background belongs behind
 // both, so use a separate drawable without moving the interactive lyrics view.
 - (id<CAMetalDrawable>)backdropFor:(SGPortFrame *)frame {
@@ -895,7 +957,9 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
     if (analysis > _analysis) {
         _analysis = analysis;
         _sampleAt = now;
-        if (_renderer.wantsDetailedAudio) SGRSpectrumShaderRead(_spectrum,_wave,_keys);
+        if (_renderer.wantsDetailedAudio)
+            SGRSpectrumShaderRead(_renderer.wantsSpectrum ? _spectrum : NULL,
+                                  _renderer.wantsSound ? _wave : NULL, _renderer.wantsKeys ? _keys : NULL);
         memset(_levels,0,sizeof(_levels));
         for (int i=0; i<SGPortBands; i++) _levels[i/8] += fmaxf(0,(bands[i]+60)/60)/8;
         float kick = _levels[0];
@@ -912,9 +976,11 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
         _average += (kick-_average)*.12f;
     } else if (!frame->playing || now-_sampleAt > .1) {
         for (int i=0; i<3; i++) _levels[i] *= .88f;
-        for (int i=0; i<128; i++) _spectrum[i] *= .88f;
-        memset(_wave,0,sizeof(_wave));
-        memset(_keys,0,sizeof(_keys));
+        if (_renderer.wantsSpectrum) {
+            for (int i=0; i<128; i++) _spectrum[i] *= .88f;
+        }
+        if (_renderer.wantsSound) memset(_wave,0,sizeof(_wave));
+        if (_renderer.wantsKeys) memset(_keys,0,sizeof(_keys));
     }
     frame->bass = MIN(1,_levels[0]);
     frame->mid = MIN(1,_levels[1]);
@@ -930,8 +996,8 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
     frame->beatPhase = fmin(1,(now-_beatAt)*_bpm/60);
     frame->beatConfidence = _bpm && frame->playing ? fmax(0,1-fmax(0,now-_beatAt-60/_bpm)) : 0;
     _pulse *= expf(-frame->delta*6);
-    if (_renderer.wantsDetailedAudio) {
-        memcpy(frame->keys,_keys,sizeof(_keys));
+    if (_renderer.wantsKeys) memcpy(frame->keys,_keys,sizeof(_keys));
+    if (_renderer.wantsSound) {
         if (_lyricEnvelope) {
             SGPortLyricAudio *light = _lyricEnvelope.mutableBytes;
             if (!frame->index) memset(light, 0, sizeof(*light));
@@ -1016,15 +1082,14 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
     if (_hdr) [self updateHeadroom];
     _waitingForPermit = NO;
     CAMetalLayer *metal = (CAMetalLayer *)self.layer;
-    SGPortFrame frame = SGPortSnapshot(self.bounds.size, metal.contentsScale);
+    NSString *uri = SGURIString(state.track.URI);
+    SGPortFrame frame = portSnapshotForState(self.bounds.size, metal.contentsScale, state, uri, playing, _musicBar);
     if (!link) _stillPosition = frame.position;
     frame.delta = link ? MIN(.1, now - _lastFrame) : 0;
     frame.time = (_frozenAt ?: now) - _started;
     frame.index = _index;
     _lastFrame = now;
     SGShaderPortFeed *feed = SGShaderPortCurrentFeed();
-    SPTPlayerTrack *track = state.track;
-    NSString *uri = SGURIString(track.URI);
     if (!_trackAt || (uri != _track && ![uri isEqual:_track])) {
         _track = uri;
         _askLyricsAt = 0;
@@ -1051,8 +1116,10 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
     frame.newTaps = _newTaps;
     if (frame.playing) _motion += frame.delta*(1+_pulse*.5f);
     frame.motion = _motion;
-    UIEdgeInsets safe = self.safeAreaInsets;
-    frame.safeArea = (simd_float4){safe.top,safe.right,safe.bottom,safe.left};
+    if (!_musicBar) {
+        UIEdgeInsets safe = self.safeAreaInsets;
+        frame.safeArea = (simd_float4){safe.top,safe.right,safe.bottom,safe.left};
+    }
     if (_shader.spot == SGShaderPortSpotTabBar)
         [self prepareBarFrame:&frame at:now];
     if (!_shader.builtInPrism && _shader.spot == SGShaderPortSpotPlayer) {
@@ -1092,7 +1159,13 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
         return;
     }
     _noDrawable = NO;
-    id<CAMetalDrawable> background = frame.lyricTextOnly ? nil : [self backdropFor:&frame];
+    id<CAMetalDrawable> background = _musicBar ? [self miniPlayerFor:&frame] :
+        frame.lyricTextOnly ? nil : [self backdropFor:&frame];
+    // If one drawable is busy, keep the last complete pair on screen.
+    if (_musicBar && _backdrop && !background) {
+        [_renderer cancelFrame];
+        return;
+    }
     // The full-size opaque pass must never land in front of the player controls,
     // even during presentation when the background field has not attached yet.
     if (_shader.backgroundPass && !background && !frame.lyricTextOnly) {
@@ -1126,15 +1199,6 @@ static AVPlayerItemVideoOutput *newVideoOutput(AVPlayerItem *item) {
         return;
     }
     if (background) _lastLyricBackground = frame.displayTarget;
-    if (_musicBar && [self.superview conformsToProtocol:@protocol(SGPortBarLighting)]) {
-        id<SGPortBarLighting> host = (id)self.superview;
-        if (frame.playing && uri.length && (_bar.hits.x || _bar.hits.y || _bar.hits.z)) {
-            SGPortBarLight light = {_bar.hits, frame.bass, frame.beat, _barGlow ? _barGlow.value : 1};
-            [host sg_displayBarLight:light feed:feed];
-        } else {
-            [host sg_clearBarLight];
-        }
-    }
     BOOL player = _shader.workshop && _shader.spot == SGShaderPortSpotPlayer;
     BOOL first = _index++ == 0;
     BOOL takeField = !_ownsField && _shader.spot != SGShaderPortSpotTabBar && _shader.drawsBackground;
@@ -1290,7 +1354,8 @@ void SGShaderPortAttach(UIView *host, SGShaderPortSpot spot, BOOL onTop) {
         frame = [host convertRect:host.window.bounds fromView:host.window];
     } else if (onTop && host.window) frame.size.height = host.window.bounds.size.height;
     if (!CGRectEqualToRect(view.frame, frame)) view.frame = frame;
-    if (view.hidden || !view.window) [view updateMotion];
+    if (view.hidden || !view.window || (spot == SGShaderPortSpotTabBar && !shaderVisible(host)))
+        [view updateMotion];
     if (pick.linePass) [view maskLines];
     if (!onTop && host.subviews.firstObject != view) [host sendSubviewToBack:view];
 }

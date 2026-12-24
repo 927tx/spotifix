@@ -5,12 +5,20 @@ shows in the app (`scripts/whats-new.sh`, run by `tweak/Makefile`): a `## <versi
 `### Fixes` or `### Performance` over one `* ` line for each change. A version with no section here has no What's new
 row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
+## 1.5.1 (2026-12-24)
+
+### Performance
+
+* Tab effects skip empty space around the controls and read playback state once per frame. The animation still flows across the tabs and mini player.
+* Automatic, Balanced and Battery Saver limit the resolution of the light behind the mini player on high-density screens. All modes reduce it when the phone gets warm. Text, artwork and controls stay sharp.
+* Waveform skips unused frequency and pitch calculations. Other effects share the audio data they need while visible.
+
 ## 1.5.0 (2026-12-16)
 
 ### Features
 
 * On iPhone Duo, unfold to see lyrics or the queue beside the player. In a laptop pose, the controls stay below the fold when there’s room. Albums and playlists can show the cover beside the title in wide windows.
-* All 14 built-in tab effects follow the beat in colors from the album cover. Watch the same beats travel across the mini player. For Cinema effects, adjust Beat response in Clover’s Tab bar settings.
+* All 14 built-in tab effects follow the beat in colors from the album cover. The animation flows between the tabs and mini player, even when they sit side by side. For Cinema effects, adjust Beat response in Clover’s Tab bar settings.
 * Choose from 18 new Home Screen icons in Appearance → App icon, including the standard green Spotify logo, glass and vinyl designs.
 * Word timing first can keep your preferred lyrics and use matching word timings from another enabled source, even when the lines break in different places.
 * Join the Spotifix Discord from the bottom of Spotifix settings.

@@ -7,6 +7,9 @@
 
 typedef struct {
     SGPortBarLayout layout;
+    // Live glass in the tab canvas's point space. It can sit above y = 0.
+    CGRect miniPlayer;
+    CGFloat miniRadius;
     simd_float4 tab, morph, track, hits;
 } SGPortBarFrame;
 
@@ -55,9 +58,10 @@ SGPortFailure SGPortCommandFailure(NSError *error);
 @property (nonatomic, readonly) BOOL wantsWordAtlas;
 @property (nonatomic, readonly) BOOL feedback, wantsClip, wantsText;
 @property (nonatomic, readonly) BOOL wantsAudio, wantsSound, wantsDetailedAudio;
+@property (nonatomic, readonly) BOOL wantsSpectrum, wantsKeys;
 @property (nonatomic, copy) NSArray<SGPortLine *> *lines;
 @property (nonatomic, strong) id<MTLTexture> clip;
-// Optional full-screen drawable behind the controls. Lines stay in their own stage.
+// Second drawable for the lyrics background or the mini player glass.
 @property (nonatomic, strong) id<MTLTexture> backdrop;
 @property (nonatomic) CGRect stagePixels;
 @property (nonatomic) float backgroundScale;

@@ -118,7 +118,7 @@ typedef struct {
     F(textReady) F(textAspect) F(tilt) F(tiltSmooth) F(levelSmooth) F(bassSmooth) F(pinch) F(sinceTouch) F(tap) \
     F(tapElement) F(elementRects) F(elementStates) F(tapCount) F(newTaps) F(imageReady) F(imagesReady) \
     F(barLayer) F(barContracted) F(barHandOff) F(barShown) F(barCanvas) F(barRect) F(barTab) F(barPress) \
-    F(barMorph) F(barInfo) F(barTrack) F(barRadii) F(barHits) \
+    F(barMorph) F(barInfo) F(barTrack) F(barRadii) F(barHits) F(barViewport) \
     F(lyricsReady) F(lyricsTiming) F(lyricIndex) F(lyricCount) F(lyricLines) F(lyricWords) F(gyro) F(motion) \
     F(sinceTrackChange) F(trackSeed) F(beat) F(beatCount) F(beatPhase) F(beatConfidence) F(bpm) F(heard) \
     F(safeArea) F(column) F(anchor) F(em) F(timing) F(inBreak) F(dim) F(glow) F(fade) F(backgroundScale) F(key) \
@@ -485,7 +485,11 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
     _textures = _program->_textures;
     _samplers = _program->_samplers;
     _wantsSound = _program->_wantsSound;
-    _wantsDetailedAudio = _wantsSound || [_program->_structure memberByName:@"key"] != nil;
+    _wantsKeys = [_program->_structure memberByName:@"key"] != nil;
+    // Workshop imports may read either row. The shipped Waveform only
+    // samples the signed PCM row, never the frequency bins.
+    _wantsSpectrum = _wantsSound && !(shader.bundledTabEffect && [shader.identifier isEqual:@"spotifix.tab.waveform"]);
+    _wantsDetailedAudio = _wantsSound || _wantsKeys;
     _wantsAudio = _program->_wantsAudio || _wantsDetailedAudio;
     _wantsLyrics = _program->_wantsLyrics;
     _wantsWordAtlas = _program->_wantsWordAtlas;
@@ -567,7 +571,9 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
 - (void)takeSound:(const float *)spectrum wave:(const float *)wave {
     if (!_wantsSound) return;
     _hasSamples = YES;
-    for (int i=0; i<128; i++) _samples[0][i] = spectrum[i];
+    if (_wantsSpectrum) {
+        for (int i=0; i<128; i++) _samples[0][i] = spectrum[i];
+    }
     for (int i=0; i<256; i++) _samples[1][i] = wave[i];
 }
 
@@ -738,7 +744,7 @@ SGPortFailure SGPortCommandFailure(NSError *error) {
 
 // Layout IDs and uniform names follow the Workshop contract 1 bar block.
 // Keep the live bar separate from the player layout's approximate text bands.
-static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFrame *frame) {
+static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFrame *frame, BOOL builtIn) {
     const SGPortBarFrame *bar = frame->bar;
     const SGPortBarLayout *pieces = &bar->layout;
     float width = frame->size.width, height = frame->size.height;
@@ -752,7 +758,7 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
     for (int i = 0; i < 32; i++) {
         CGRect rect;
         BOOL on = NO;
-        if (i == 0) { rect = pieces->capsule; on = frame->playing; }
+        if (i == 0) { rect = builtIn ? bar->miniPlayer : pieces->capsule; on = frame->playing; }
         else if (i == 1) rect = pieces->cover;
         else if (i >= 16 && i < 16 + islands) {
             rect = pieces->islands[i - 16];
@@ -767,6 +773,7 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
                                 CGRectGetWidth(rect)/width, CGRectGetHeight(rect)/height};
         states[i] = (simd_float4){1, 0, on, on && i >= 22 ? bar->tab.z : 10000};
         radii[i] = MIN(CGRectGetWidth(rect), CGRectGetHeight(rect)) * (i == 1 ? .15 : .5);
+        if (i == 0 && builtIn && bar->miniRadius > 0) radii[i] = MIN(radii[i], bar->miniRadius);
         if (i >= 16 && i < 16 + islands && pieces->islandRadii[i - 16] > 0)
             radii[i] = MIN(radii[i], pieces->islandRadii[i - 16]);
         if (i == 0 || (i >= 16 && i < 22)) bounds = CGRectUnion(bounds, rect);
@@ -778,7 +785,7 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
     writeValue(bytes, &layout->barCanvas, (float[4]){width, height, pieces->overflow, frame->scale});
     writeValue(bytes, &layout->barRect, (float[4]){CGRectGetMinX(bounds), height-CGRectGetMaxY(bounds),
                                                  CGRectGetWidth(bounds), CGRectGetHeight(bounds)});
-    writeValue(bytes, &layout->barInfo, (float[4]){tabs, islands, selected, !CGRectIsEmpty(pieces->capsule)});
+    writeValue(bytes, &layout->barInfo, (float[4]){tabs, islands, selected, rects[0].z > 0});
     writeValue(bytes, &layout->barTab, (const float *)&bar->tab);
     writeValue(bytes, &layout->barMorph, (const float *)&bar->morph);
     writeValue(bytes, &layout->barTrack, (const float *)&bar->track);
@@ -819,7 +826,7 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
     PUT(tap,f.tapX,f.tapY,f.tapCount ? f.tapAge : 10000,f.tapStreak);
     PUT(tapElement,-1);
     if (_bar && f.bar) {
-        fillBar(layout, bytes, &f);
+        fillBar(layout, bytes, &f, _barPalette);
         PUT(barLayer, !_barLayers || (_barLayers & 1) ? 0 : (_barLayers & 2) ? 1 : 2);
     } else if (layout->elementRects.count && width > 0 && height > 0) {
         simd_float4 rects[32] = {}, states[32] = {};
@@ -1026,7 +1033,34 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
     return YES;
 }
 
-- (BOOL)encodePlayer:(id<MTLCommandBuffer>)command target:(id<MTLTexture>)target opaque:(BOOL)opaque pipeline:(id<MTLRenderPipelineState>)pipeline {
+// The tab host also covers the safe area and, when minimized, a wide
+// empty slot for the player. The render pass clears untouched pixels to transparent.
+// Round outward so a fractional glass edge never loses its last pixel.
+static void drawTabIslands(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target, const SGPortFrame *frame) {
+    if (frame->size.width <= 0 || frame->size.height <= 0) return;
+    const SGPortBarLayout *layout = &frame->bar->layout;
+    CGRect canvas = CGRectMake(0, 0, target.width, target.height);
+    CGAffineTransform scale = CGAffineTransformMakeScale(target.width/frame->size.width, target.height/frame->size.height);
+    CGRect clips[2];
+    int count = 0;
+    for (int i = 0; i < MIN(2, layout->islandCount); ++i) {
+        CGRect rect = CGRectIntegral(CGRectApplyAffineTransform(layout->islands[i], scale));
+        rect = CGRectIntersection(rect, canvas);
+        if (!CGRectIsEmpty(rect)) clips[count++] = rect;
+    }
+    if (count == 2 && CGRectIntersectsRect(clips[0], clips[1])) {
+        clips[0] = CGRectUnion(clips[0], clips[1]);
+        count = 1;
+    }
+    for (int i = 0; i < count; ++i) {
+        CGRect rect = clips[i];
+        [encoder setScissorRect:(MTLScissorRect){rect.origin.x,rect.origin.y,rect.size.width,rect.size.height}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+}
+
+- (BOOL)encodePlayer:(id<MTLCommandBuffer>)command target:(id<MTLTexture>)target opaque:(BOOL)opaque
+            pipeline:(id<MTLRenderPipelineState>)pipeline tabs:(const SGPortFrame *)tabs {
     id<MTLRenderCommandEncoder> encoder = beginPass(command,target,opaque);
     if (!encoder) return NO;
     [encoder setRenderPipelineState:pipeline];
@@ -1050,9 +1084,9 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
     [_samplers enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
         [encoder setFragmentSamplerState:self->_sampler atIndex:index];
     }];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    // Imported bar layers share the same state, frame and drawable. The
-    // bundled effects each have one layer and take the single draw above.
+    if (tabs) drawTabIslands(encoder, target, tabs);
+    else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // Imported bar layers share the same state, frame and drawable.
     if (pipeline == _program->_pipeline && (_barLayers & (_barLayers-1))) {
         for (int i = 1; i < 3; i++) {
             if (!(_barLayers & (1 << i)) || !(_barLayers & ((1 << i)-1))) continue;
@@ -1167,12 +1201,23 @@ static void fillBar(const SGPortLayout *layout, uint8_t *bytes, const SGPortFram
             if (!_state || !_nextState) return nil;
             [beginPass(command,_state,NO) endEncoding];
         }
-        if (![self encodePlayer:command target:_nextState opaque:NO pipeline:_program->_statePass]) return nil;
+        if (![self encodePlayer:command target:_nextState opaque:NO pipeline:_program->_statePass tabs:NULL]) return nil;
         id<MTLTexture> old = _state;
         _state = _nextState;
         _nextState = old;
     }
-    if (_linePass ? ![self encodeLines:command target:target backdrop:backdrop textOnly:frame.lyricTextOnly] : ![self encodePlayer:command target:target opaque:opaque pipeline:_program->_pipeline]) return nil;
+    // Prism and imports can intentionally paint outside the tab islands.
+    const SGPortFrame *tabs = _barPalette && !_prism && frame.bar ? &frame : NULL;
+    if (_linePass ? ![self encodeLines:command target:target backdrop:backdrop textOnly:frame.lyricTextOnly] :
+        ![self encodePlayer:command target:target opaque:opaque pipeline:_program->_pipeline tabs:tabs]) return nil;
+    if (_barPalette && backdrop) {
+        // setFragmentBytes snapshots the first pass. Only the viewport changes
+        // for the second, with the same scene, sample texture and beat phases.
+        const SGPortUniform *viewport = &_program->_layout.barViewport;
+        if (!_uniforms || !viewport->count || !frame.bar || CGRectIsEmpty(frame.bar->miniPlayer)) return nil;
+        writeValue(_uniforms.mutableBytes, viewport, (float[4]){backdrop.width, backdrop.height});
+        if (![self encodePlayer:command target:backdrop opaque:NO pipeline:_program->_pipeline tabs:NULL]) return nil;
+    }
     // All reads precede this copy on the same queue, including when several frames are in flight.
     if (_feedback) {
         id<MTLBlitCommandEncoder> copy = [command blitCommandEncoder];
