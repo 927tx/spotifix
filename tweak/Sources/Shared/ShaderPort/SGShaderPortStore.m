@@ -194,10 +194,13 @@ static NSArray<SGPortShaderParam *> *paramsFromArray(NSArray *array) {
     return params;
 }
 
-SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
+static SGPortShader *readShader(NSURL *url, SGShaderPortSpot folderSpot, NSString *tabHeader) {
     NSError *error = nil;
     BOOL package = [url.pathExtension.lowercaseString isEqual:@"json"];
     NSString *source = package ? nil : [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&error];
+    NSString *directive = @"#include \"TabScene.metalh\"";
+    if (tabHeader.length && [source hasPrefix:directive])
+        source = [tabHeader stringByAppendingString:[source substringFromIndex:directive.length]];
     NSString *stem = url.lastPathComponent.stringByDeletingPathExtension;
     if (!package && source.length == 0) {
         SGPortShader *broken = [[SGPortShader alloc] init];
@@ -269,7 +272,7 @@ SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
     if (meta) {
         NSString *name = [meta[@"name"] description];
         if (name.length) shader.name = name;
-        NSString *kind = [[meta[@"kind"] description] lowercaseString];
+        NSString *kind = [[meta[@"kind"] ?: body[@"kind"] description] lowercaseString];
         if ([kind isEqualToString:@"player"]) shader.spot = SGShaderPortSpotPlayer;
         else if ([kind isEqual:@"bar"] || [kind isEqualToString:@"tabbar"] || [kind isEqualToString:@"tab_bar"]) shader.spot = SGShaderPortSpotTabBar;
         else if ([kind isEqualToString:@"lyrics"] || [kind isEqualToString:@"lyric"]) shader.spot = SGShaderPortSpotLyrics;
@@ -279,6 +282,25 @@ SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
         if ([params isKindOfClass:[NSArray class]]) shader.params = paramsFromArray(params);
     }
     if (shader.linePass) shader.spot = SGShaderPortSpotLyrics;
+    // Files can supply a generated Metal file on its own. These two uniform
+    // members distinguish a contract-1 bar module from a player module.
+    if (!package && !meta && shader.spot == SGShaderPortSpotPlayer &&
+        [source containsString:@"barLayer"] && [source containsString:@"barCanvas"])
+        shader.spot = SGShaderPortSpotTabBar;
+    if (shader.spot == SGShaderPortSpotTabBar) {
+        // A bar can remain visible across pages. Apply the same ceiling to
+        // standalone Metal, Workshop packages and the included effects.
+        shader.scale = fminf(.5f, shader.scale);
+        shader.fps = fminf(24, shader.fps);
+        if (!package) shader.source = SGPortContractSource(source, NO);
+        NSArray *layers = meta[@"layers"];
+        if (layers) {
+            NSSet *names = [layers isKindOfClass:NSArray.class] && layers.count <= 3 ? [NSSet setWithArray:layers] : nil;
+            if (!names.count || names.count != layers.count ||
+                ![names isSubsetOfSet:[NSSet setWithArray:@[@"behind", @"glass", @"front"]]])
+                shader.problem = SGL(@"clover.library.contract", @"Unsupported shader contract.");
+        }
+    }
     if (sidecarFloat(meta, @"contract", 1) != 1) shader.problem = SGL(@"clover.library.contract", @"Unsupported shader contract.");
     if ([meta[@"images"] isKindOfClass:NSArray.class]) {
         NSMutableDictionary *files = [NSMutableDictionary dictionary];
@@ -291,8 +313,9 @@ SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
         NSMutableArray *roots = [NSMutableArray array];
 #if TARGET_OS_IOS || TARGET_OS_MACCATALYST
         for (NSString *name in @[currentFolder, legacyFolder]) {
-            NSURL *player = [localRoot(name) URLByAppendingPathComponent:@"Player" isDirectory:YES];
-            if ([NSFileManager.defaultManager fileExistsAtPath:player.path]) [roots addObject:player];
+            NSString *subfolder = shader.spot == SGShaderPortSpotTabBar ? @"TabBar" : @"Player";
+            NSURL *assets = [localRoot(name) URLByAppendingPathComponent:subfolder isDirectory:YES];
+            if ([NSFileManager.defaultManager fileExistsAtPath:assets.path]) [roots addObject:assets];
         }
 #endif
         [roots addObject:folder];
@@ -329,6 +352,10 @@ SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
     return shader;
 }
 
+SGPortShader *SGShaderPortRead(NSURL *url, SGShaderPortSpot folderSpot) {
+    return readShader(url, folderSpot, nil);
+}
+
 // A visible, six-second loop in each picker, even on a fresh install with no Documents yet.
 // The same source tests the clock and reflected aspect on a phone, bar or 3:4 movie.
 static SGPortShader *prism(SGShaderPortSpot spot) {
@@ -342,7 +369,7 @@ static SGPortShader *prism(SGShaderPortSpot spot) {
     shader.source =
         @"#include <metal_stdlib>\n"
          "using namespace metal;\n"
-         "struct Uniforms { float time, aspect, bass; };\n"
+         "struct Uniforms { float time, aspect, bass, beat, barShown; float4 color0, color1; };\n"
          "struct Out { float4 position [[position]]; float2 uv; };\n"
          "vertex Out port_vertex(uint i [[vertex_id]]) {\n"
          "    float2 p = float2((i << 1) & 2, i & 2);\n"
@@ -353,6 +380,12 @@ static SGPortShader *prism(SGShaderPortSpot spot) {
          "    float x = in.uv.x * clamp(u.aspect, 0.8, 2.0);\n"
          "    float wave = 0.5 + 0.25 * sin(4*x + t) + 0.12 * cos(7*x - t);\n"
          "    float glow = exp(-5.0 * abs(in.uv.y - wave));\n"
+         "    if (u.barShown > 0.5) {\n"
+         "        float3 tone = mix(u.color0.rgb,u.color1.rgb,0.5+0.5*cos(3*x-t));\n"
+         "        float crest = exp(-abs(in.uv.y-wave)*(9.0-6.0*u.beat));\n"
+         "        float light = saturate(0.15+0.29*glow+0.16*u.bass+u.beat*(0.42+0.5*crest));\n"
+         "        return float4(tone*light,light);\n"
+         "    }\n"
          "    float3 ink = mix(float3(0.06,0.82,1), float3(0.92,0.12,0.85), 0.5 + 0.5*cos(3*x-t));\n"
          "    return float4(ink * (0.12 + glow * (0.42 + u.bass * 0.12)), 0.72);\n"
          "}\n";
@@ -379,6 +412,7 @@ static NSArray<NSURL *> *contents(NSURL *folder) {
 }
 
 NSString *SGShaderPortCollectionTitle(NSString *folder) {
+    if ([folder isEqual:@"Cinema"]) return SGL(@"settings.player.landscape.cinema", @"Cinema");
     if ([folder isEqual:@"Messages"]) return SGL(@"settings.lockscreen.lyrics_layout.choice.messages", @"Messages");
     if ([folder isEqual:@"Newspaper"]) return SGL(@"settings.clover.newspaper", @"Newspaper");
     if ([folder isEqual:@"Duotone"]) return SGL(@"settings.clover.duotone", @"Duotone");
@@ -415,6 +449,11 @@ static SGPortShader *albumCard(NSString *collection, NSString *font, NSString *a
 static void collect(NSURL *folder, BOOL root, NSString *bundleFolder,
                     NSMutableDictionary<NSString *, SGPortShader *> *byID) {
     if (!folder || ![NSFileManager.defaultManager fileExistsAtPath:folder.path]) return;
+    // Metal compiles from a string. Resolve just the shipped shared header
+    // once per scan, without enabling filesystem includes for imports.
+    BOOL tabCinema = !root && [bundleFolder isEqual:@"SpotifixTabs"] && [folder.lastPathComponent isEqual:@"Cinema"];
+    NSString *tabHeader = tabCinema ? [NSString stringWithContentsOfURL:[folder URLByAppendingPathComponent:@"TabScene.metalh"]
+        encoding:NSUTF8StringEncoding error:nil] : nil;
     for (NSURL *item in [contents(folder) sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
         return [a.lastPathComponent compare:b.lastPathComponent];
     }]) {
@@ -426,7 +465,7 @@ static void collect(NSURL *folder, BOOL root, NSString *bundleFolder,
         if (![ext isEqual:@"metal"] && ![ext isEqual:@"json"]) continue;
         if ([ext isEqual:@"json"] && [NSFileManager.defaultManager fileExistsAtPath:
             [item.URLByDeletingPathExtension URLByAppendingPathExtension:@"metal"].path]) continue;
-        SGPortShader *shader = SGShaderPortRead(item, root ? SGShaderPortSpotPlayer : spotOfFolder(folder.lastPathComponent));
+        SGPortShader *shader = readShader(item, root ? SGShaderPortSpotPlayer : spotOfFolder(folder.lastPathComponent), tabHeader);
         if (!shader) continue;
         // Keep both the native Spotifix edition and the matching Workshop original.
         // The old style ID still selects the edition after an upgrade.
@@ -440,6 +479,31 @@ static void collect(NSURL *folder, BOOL root, NSString *bundleFolder,
         // Existing Workshop imports keep their settings and update the bundled
         // entry in place. Never list the same scene twice or lose its grouping.
         SGPortShader *previous = byID[key];
+        // Only the shipped, transparent artwork can be placed over controls.
+        // A local file with a matching stem must never inherit that privilege.
+        if (previous.bundledTabEffect) continue;
+        if (shader.spot == SGShaderPortSpotTabBar && [bundleFolder isEqual:@"SpotifixTabs"]) {
+            shader.collection = tabCinema ? @"Cinema" : @"Spotifix";
+            shader.bundledTabEffect = YES;
+            if (tabCinema) {
+                if ([shader.identifier isEqual:@"spotifix.tab.city"])
+                    shader.name = SGL(@"settings.visual_mode.night_city", @"Night City");
+                else if ([shader.identifier isEqual:@"spotifix.tab.periapsis"])
+                    shader.name = SGL(@"settings.visual_mode.periapsis", @"Periapsis");
+                else if ([shader.identifier isEqual:@"spotifix.tab.rain"])
+                    shader.name = SGL(@"settings.visual_mode.rain", @"Digital Rain");
+                else if ([shader.identifier isEqual:@"spotifix.tab.aurora"])
+                    shader.name = SGL(@"settings.visual_mode.aurora", @"Aurora");
+                else if ([shader.identifier isEqual:@"spotifix.tab.route66"])
+                    shader.name = SGL(@"settings.visual_mode.sundown", @"Route 66");
+                else if ([shader.identifier isEqual:@"spotifix.tab.spotlight"])
+                    shader.name = SGL(@"settings.clover.spotlight", @"Spotlight");
+                else if ([shader.identifier isEqual:@"spotifix.tab.echo"])
+                    shader.name = SGL(@"settings.clover.album_echo", @"Album Echo");
+                else if ([shader.identifier isEqual:@"spotifix.tab.leak"])
+                    shader.name = SGL(@"settings.clover.light_leak", @"Light Leak");
+            }
+        }
         if (previous && !previous.problem && shader.problem) continue;
         // An older manual import shouldn't hide a revised bundled scene.
         // Unversioned effects still follow the ordinary local override rule.
@@ -522,6 +586,8 @@ static NSArray<SGPortShader *> *scan(void) {
     }
     collect([resources URLByAppendingPathComponent:@"SpotifixLyrics" isDirectory:YES],
             YES, @"SpotifixLyrics", byID);
+    collect([resources URLByAppendingPathComponent:@"SpotifixTabs" isDirectory:YES],
+            YES, @"SpotifixTabs", byID);
     // Bundle roots can be symlinks. Identify them after the same resolution
     // used to deduplicate roots, so local imports never gain bundle privileges.
     NSURL *cinema = [resources URLByAppendingPathComponent:legacyFolder isDirectory:YES].URLByResolvingSymlinksInPath;
@@ -629,7 +695,11 @@ static NSString *pickKey(SGShaderPortSpot spot) {
 }
 
 NSString *SGShaderPortPickIdentifier(SGShaderPortSpot spot) {
-    NSString *picked = [NSUserDefaults.standardUserDefaults stringForKey:pickKey(spot)];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (spot == SGShaderPortSpotTabBar && ![defaults boolForKey:SGKeyShaderPortAmbience]) return @"off";
+    NSString *picked = [defaults stringForKey:pickKey(spot)];
+    // Legacy settings and backups only stored the Prism toggle.
+    if (spot == SGShaderPortSpotTabBar && !picked.length) return @"builtin:prism";
     return picked.length ? picked : @"off";
 }
 
@@ -660,9 +730,14 @@ NSString *SGShaderPortPickName(SGShaderPortSpot spot) {
 }
 
 void SGShaderPortSetPick(SGShaderPortSpot spot, NSString *identifier) {
-    if (![SGShaderPortPickIdentifier(spot) isEqual:(identifier.length ? identifier : @"off")]) {
+    BOOL tab = spot == SGShaderPortSpotTabBar;
+    if (tab || ![SGShaderPortPickIdentifier(spot) isEqual:(identifier.length ? identifier : @"off")]) {
         NSString *key = pickKey(spot);
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if (tab) {
+            if ([identifier isEqual:@"off"]) identifier = nil;
+            [defaults setBool:identifier.length != 0 forKey:SGKeyShaderPortAmbience];
+        }
         if (identifier.length) [defaults setObject:identifier forKey:key];
         else [defaults removeObjectForKey:key];
         SGPrefsChanged();

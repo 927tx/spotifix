@@ -31,9 +31,10 @@ typedef NS_ENUM(NSInteger, SGShaderPortSpot) {
     SGShaderPortSpotLockScreen = 3,
 };
 
-@class SGModSection;
+@class SGModSection, UIViewController;
 #define SGCloverSymbol @"suit.club.fill"
 NSArray<SGModSection *> *SGShaderPortSections(void);
+UIViewController *SGShaderPortTabBarPage(void);
 extern NSNotificationName const SGShaderPortDidChangeNotification;
 extern NSNotificationName const SGShaderPortPaletteReadyNotification;
 void SGShaderPortChanged(void);
@@ -56,6 +57,7 @@ void SGShaderPortChanged(void);
 @property (nonatomic, copy) NSString *webLayoutPreference;
 @property (nonatomic, readonly) BOOL usesSceneVideo;
 @property (nonatomic) BOOL bundledLyricVisualiser, cinemaCard, canRetry;
+@property (nonatomic) BOOL bundledTabEffect;
 @property (nonatomic, copy) NSString *identifier;   // package id, or standalone file stem
 @property (nonatomic, copy) NSString *name;         // shown in the pickers
 @property (nonatomic) SGShaderPortSpot spot;
@@ -79,6 +81,8 @@ void SGShaderPortChanged(void);
 @interface SGShaderPortFeed : NSObject
 @property (nonatomic, strong) UIColor *accent;      // nil: the engine's neutral
 @property (nonatomic, strong) UIColor *color0, *color1, *color2;
+// Cover-derived lights for the shipped tab effects and mini player only.
+@property (nonatomic, strong) UIColor *barPrimary, *barSecondary;
 @property (nonatomic, strong) UIImage *artwork;
 @property (nonatomic, copy) NSString *trackURI;
 @property (nonatomic, copy) NSString *artworkID;
@@ -121,6 +125,17 @@ NSString *SGShaderPortPickName(SGShaderPortSpot spot);
 
 // Each host owns its own view. Layout and preference changes are handled on main.
 void SGShaderPortAttach(UIView *host, SGShaderPortSpot spot, BOOL onTop);
+// The navbar supplies its existing layout in host-local UIKit points. Missing
+// pieces are CGRectZero. The renderer converts to bottom-left canvas UVs.
+typedef struct {
+    CGRect capsule, cover, islands[6], tabs[6];
+    CGFloat islandRadii[6];
+    NSInteger islandCount, tabCount, selected; // selected = -1 if none
+    CGFloat contracted, overflow;
+    // Absolute media times. Layout and state notifications must never extend a preview.
+    CFTimeInterval interactionAt, previewUntil;
+} SGPortBarLayout;
+void SGShaderPortBarLayout(UIView *host, SGPortBarLayout layout);
 BOOL SGShaderPortReplacesCover(UIView *host);
 // Main only, after the first completed frame. Video consumers still need the player's clip.
 typedef NS_ENUM(NSInteger, SGShaderPortCoverage) {

@@ -23,6 +23,7 @@
 // well, so the card is the painted view that holds the track and has no strip in it. The strip stays out
 // of the card's glass and gets a pane of its own above it, since its own paint goes clear with the rest.
 #import "Redesigned/Kit/SGRFocus.h"
+#import "Redesigned/Kit/SGRAdaptiveLayout.h"
 #import "Core/SGCore.h"
 #import "Core/SGAccentWash.h"
 #import "Redesigned/Kit/SGRField.h"
@@ -249,14 +250,18 @@ static CGRect videoSquare(UIView *video) {
     return CGRectMake((size.width - side) / 2, (size.height - side) / 2, side, side);
 }
 
-CGRect SGRNowPlayingArtworkFrameIn(UIView *host, CGFloat *radius) {
-    settleCard();
+CGRect SGRNowPlayingVisibleArtwork(UIView *host) {
     UIView *artwork = sg_cardArtwork;
     if (!artwork.window || !host) return CGRectNull;
     // A video's view shows only the square its mask leaves (maskVideoCover).
-    BOOL video = artwork == sg_videoCover;
-    if (radius) *radius = video ? sg_videoRadius : artwork.layer.cornerRadius;
-    return [host convertRect:video ? videoSquare(artwork) : artwork.bounds fromView:artwork];
+    return [host convertRect:artwork == sg_videoCover ? videoSquare(artwork) : artwork.bounds fromView:artwork];
+}
+
+CGRect SGRNowPlayingArtworkFrameIn(UIView *host, CGFloat *radius) {
+    settleCard();
+    CGRect rect = SGRNowPlayingVisibleArtwork(host);
+    if (radius && !CGRectIsNull(rect)) *radius = sg_cardArtwork == sg_videoCover ? sg_videoRadius : sg_cardArtwork.layer.cornerRadius;
+    return rect;
 }
 
 // The Jam strip. The height keeps out a view of the same module that can hold the track card too.
@@ -357,6 +362,10 @@ static CGFloat artworkRadius(CGFloat width, CGFloat cardHeight) {
     if (SGCurrentVisualMode() == SGModePixelCity) return 2;
     if (SGCurrentVisualMode() == SGModeBubbles) return width / 2;
     if (SGAeroMode()) return MIN(8, width * 0.2);
+    if (SGCurrentVisualMode() != SGModeNormal) {
+        CGFloat radius = SGRModeCoverRadius(width);
+        return sg_capsule ? MAX(radius, capsuleSquareRadius(cardHeight / 2, (cardHeight - width) / 2)) : radius;
+    }
     if (SGInt(SGRKeyBarArtworkShape, SGRFocus() ? SGRBarArtworkShapeRoundedSquare : SGRBarArtworkShapeCircle) != SGRBarArtworkShapeRoundedSquare) return width / 2;
     return sg_capsule ? capsuleSquareRadius(cardHeight / 2, (cardHeight - width) / 2) : kArtworkSquareRadius;
 }
@@ -2059,10 +2068,19 @@ static void styleNowPlayingBar(UIViewController *container) {
             else sg_barNeedsStyle = YES;
         });
     }
-    BOOL capsule = SGRPlayerIPadRegular(container.view);
+    // The Duo can present a full-width card or a narrow card beside the
+    // navigation rail. Budget for the artwork, title and six touch targets
+    // using the container, independent of the card's current constraints.
+    UIView *containerView = container.view;
+    BOOL capsule = SGRPlayerIPadRegular(containerView);
+    if (SGRRegularPhoneCanvas(containerView.window.traitCollection)) {
+        CGFloat room = MIN(CGRectGetWidth(bar.bounds), SGRFitHorizontalSafeArea(containerView, containerView.bounds).size.width);
+        capsule = room >= 6 * kMinTouchTarget + kCapsuleTextWidth + 88 &&
+                  CGRectIsNull(SGRActiveFold(containerView));
+    }
     if (capsule != sg_capsule) {
         sg_capsule = capsule;
-        SGLog(@"now playing bar: %@", capsule ? @"the iPad capsule" : @"the card");
+        SGLog(@"now playing bar: %@", capsule ? @"the wide capsule" : @"the card");
     }
     SGRBarButtons layout = buttonRow(bar);
     placeNextButton(bar, layout);
@@ -2070,7 +2088,8 @@ static void styleNowPlayingBar(UIViewController *container) {
     if (SGCurrentVisualMode()) {
         layout.buttons.tintColor = SGRBarTextInk(NO);
         layout.play.tintColor = UIColor.whiteColor;
-        if (SGAeroMode()) SGRModeControl(layout.play, SGRModePlay, 36);
+        if (SGCurrentVisualMode() != SGModeBubbles && SGCurrentVisualMode() != SGModePixelCity)
+            SGRModeControl(layout.play, SGRModePlay, 36);
     }
     CGFloat trim = placeInline(container, layout, strip);
 
